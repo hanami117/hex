@@ -504,7 +504,7 @@ impl DictationWorker {
                 .activate(&selection)
                 .map_err(|error| error.to_string())?;
             crate::dictation::vocabulary::for_capture(&screen_terms, || {
-                transcriber.transcribe_with_language(samples)
+                transcriber.transcribe_dictation(samples)
             })
             .map_err(|error| error.to_string())
         });

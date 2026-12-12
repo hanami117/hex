@@ -507,7 +507,7 @@ pub(super) fn transcribe_dictation_chunk(
     samples: Vec<f32>,
 ) -> Result<Heard, String> {
     model
-        .transcribe_with_language(samples)
+        .transcribe_dictation(samples)
         .map_err(|error| error.to_string())
 }
 

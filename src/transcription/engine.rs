@@ -1055,9 +1055,7 @@ pub(crate) fn dictation_busy() -> bool {
             .is_some_and(|engine| engine.dictating.load(Ordering::Acquire))
 }
 
-/// A whole clip as a non-macOS dictation run transcribes it: long pauses cut
-/// first, then the minimum duration and the model's trailing silence, so a
-/// trailing pause cannot trim Unified English's closing context (#1629).
+/// Cut pauses before padding to keep Unified English’s closing context (#1629).
 #[cfg(not(target_os = "macos"))]
 fn padded_whole_clip(
     clip: Vec<f32>,
@@ -1065,6 +1063,7 @@ fn padded_whole_clip(
     model: Option<crate::transcription::models::TranscriptionModelId>,
 ) -> Vec<f32> {
     let mut clip = whole_clip(clip, skip_pauses);
+    crate::transcription::nano_audio::prepare(&mut clip, model);
     crate::transcription::pad_gguf_samples(&mut clip, model);
     clip
 }

@@ -137,6 +137,9 @@ impl SpeechFrames {
 pub struct PauseSegmenter {
     thresholds: Thresholds,
     speech: SpeechFrames,
+    // Independent speech detector on a rumble-filtered copy, only for
+    // Nano's short English gaps. It may veto a cut, never force one.
+    rumble_guard: Option<(SpeechFrames, f32)>,
     frame: Vec<f32>,
     position: usize,
     piece_start: usize,
@@ -148,12 +151,14 @@ impl PauseSegmenter {
     /// Nano can finish a short English phrase during a normal release gap.
     /// Leave 80 ms on each side and never cut just because time elapsed.
     pub(crate) fn for_english_nano() -> Self {
-        Self::with_thresholds(
+        let mut detector = Self::with_thresholds(
             Duration::from_millis(800),
             Duration::from_millis(160),
             Duration::from_secs(6),
             Duration::from_millis(160),
-        )
+        );
+        detector.rumble_guard = Some((SpeechFrames::default(), 0.0));
+        detector
     }
 
     /// Key-up is a stronger end signal than an ordinary gap between words.
@@ -244,7 +249,22 @@ impl PauseSegmenter {
 
     fn complete_frame(&mut self) -> Option<usize> {
         self.position += FRAME_SAMPLES;
-        if self.speech.is_speech(&self.frame) {
+        let level = self.speech.classify(&self.frame);
+        if let Some((filtered, dc)) = &mut self.rumble_guard {
+            // The scratch frame is cleared after this decision. Neither
+            // the capture nor the detector's original floor is modified.
+            for sample in &mut self.frame {
+                if sample.is_finite() {
+                    *dc += 0.029 * (*sample - *dc);
+                    *sample -= *dc;
+                }
+            }
+            if filtered.is_speech(&self.frame) && !level.speech && !level.quiet {
+                self.silent_frames = 0;
+                return None;
+            }
+        }
+        if level.speech {
             self.silent_frames = 0;
             self.heard_speech = true;
             return None;
@@ -327,6 +347,30 @@ pub(crate) mod tests {
 
     fn ms(samples: usize) -> usize {
         samples * 1_000 / SAMPLE_RATE
+    }
+
+    #[test]
+    fn nano_does_not_split_a_soft_syllable_under_rumble() {
+        let mut detector = PauseSegmenter::for_english_nano();
+        let mut cuts = Vec::new();
+        for frame in 0..76 {
+            let samples: Vec<_> = (0..320)
+                .map(|i| {
+                    let t = std::f32::consts::TAU * (frame * 320 + i) as f32 / 16000.0;
+                    let amplitude = match frame {
+                        10..=39 => 0.09,
+                        40..=59 => 0.009,
+                        _ => 0.0,
+                    };
+                    0.005 * (35.0 * t).sin() + amplitude * (270.0 * t).sin()
+                })
+                .collect();
+            if let Some(cut) = detector.push(&samples) {
+                cuts.push(cut);
+            }
+        }
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts[0] > 60 * 320);
     }
 
     #[test]

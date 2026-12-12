@@ -643,7 +643,7 @@ mod tests {
             let offline: Offline = Box::new(move |model, samples| {
                 model
                     .activate(&selected)
-                    .and_then(|model| model.transcribe_with_language(samples))
+                    .and_then(|model| model.transcribe_dictation(samples))
                     .map_err(|error| error.to_string())
             });
             let result = engine
