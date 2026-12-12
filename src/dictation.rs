@@ -1452,9 +1452,19 @@ impl DictationCapture {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        let through = recording.pre_press
-            + ended_at.duration_since(recording.started_at)
-            + tail.min(release_tail::MIN_RELEASE_TAIL);
+        // Unlike a live stream, pause chunks can inspect the closing audio
+        // speculatively. A cut past the kept clip falls back to the full clip.
+        let lookahead = if recording
+            .pause_chunks
+            .as_deref_mut()
+            .is_some_and(PauseChunks::prepare_release)
+        {
+            tail.min(POST_RELEASE_TAIL)
+        } else {
+            tail.min(release_tail::MIN_RELEASE_TAIL)
+        };
+        let through =
+            recording.pre_press + ended_at.duration_since(recording.started_at) + lookahead;
         recording.feed_limit = Some(samples_for(through, PARAKEET_SAMPLE_RATE));
     }
 

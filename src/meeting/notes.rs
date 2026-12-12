@@ -507,6 +507,9 @@ pub(super) fn notes_file_footer(writer: Option<&NotesWriter>) -> String {
 
 fn notes_footer_for(writer: Option<&NotesWriter>, details: &str, without_a_writer: &str) -> String {
     match writer {
+        Some(NotesWriter::Codex { model }) => {
+            format!("Written by {model} through Codex; {details}")
+        }
         Some(NotesWriter::AppleIntelligence) => {
             format!("Written on this Mac by Apple Intelligence; {details}")
         }

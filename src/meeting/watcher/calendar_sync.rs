@@ -12,6 +12,7 @@ pub(super) fn calendar_start(meeting: &CalendarMeeting) -> Start {
     let provider = meeting.link.as_ref().map(|link| link.provider);
     Start {
         meeting: MeetingStart {
+            tracks: meeting::RecordingTracks::Call,
             title: Some(meeting.display_title()),
             app: provider.map(|provider| provider.label().to_string()),
             application: provider

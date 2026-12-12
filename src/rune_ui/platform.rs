@@ -667,6 +667,7 @@ impl PlatformState {
 /// `RevealTarget` the pane labeled its menu item with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MeetingRequest {
+    LongDictation,
     Start,
     Stop,
     /// Import a local audio file as a meeting (macOS; Labs › Import audio).

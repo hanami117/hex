@@ -7,6 +7,32 @@ use crate::control::{ControlReply, MeetingReport};
 use crate::meeting::MeetingRequest;
 use crate::meeting::watcher::MeetingMenuState;
 
+/// Use a distinct wire command so an older host cannot accidentally record
+/// both tracks when the caller requested a microphone-only dictation.
+pub(crate) fn plan_capture(
+    state: &MeetingMenuState,
+    command: crate::control::ControlCommand,
+) -> Result<MeetingRequest, ControlReply> {
+    use crate::control::ControlCommand;
+    match command {
+        ControlCommand::MeetingRecord { title } => plan(state, false, title, None),
+        ControlCommand::MeetingStop { id } => plan(state, true, None, id.as_deref()),
+        ControlCommand::LongDictation { title } => {
+            if !crate::labs::feature_on(crate::labs::Feature::LongDictation) {
+                return Err(ControlReply::error(
+                    "feature-off",
+                    "Turn on Long dictation in Labs",
+                ));
+            }
+            plan(state, false, title, None).map(|request| match request {
+                MeetingRequest::Start { title } => MeetingRequest::LongDictation { title },
+                other => other,
+            })
+        }
+        _ => unreachable!("only recorder commands reach the meeting controller"),
+    }
+}
+
 /// What `record` or `stop` asks the recorder for `state`, or the reply when
 /// there is nothing to ask. Commands are idempotent: one the state already
 /// answers changes nothing.

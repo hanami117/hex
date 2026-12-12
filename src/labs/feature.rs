@@ -129,7 +129,7 @@ macro_rules! define_features {
             /// (in addition to `Lock::Labs`, which locks every Labs feature).
             pub const fn lock(self) -> Option<crate::policy::Lock> {
                 match self {
-                    Self::VoicePrompt => Some(crate::policy::Lock::OpenCodeProcessing),
+                    Self::VoicePrompt | Self::Codex => Some(crate::policy::Lock::OpenCodeProcessing),
                     _ if matches!(self.group(), Group::Meetings) => {
                         Some(crate::policy::Lock::Meetings)
                     }
@@ -272,6 +272,11 @@ define_features! {
     HorizonTyping => labs(horizon_typing), "horizon-typing", Output, Everyone, MACOS, 20261208;
     VocabularySpellings => labs(vocabulary_spellings), "vocabulary-spellings", Dictation, Everyone, EVERY, 20261209;
     SoundAlikeVocabulary => labs(sound_alike_vocabulary), "sound-alike-vocabulary", Dictation, Everyone, EVERY, 20261210;
+    CohereFast => labs(cohere_fast), "cohere-fast", Dictation, Everyone, EVERY, 20261212;
+    Codex => labs(codex), "codex", Dictation, Everyone, EVERY, 20261212;
+    MutedCalls => labs(muted_calls), "muted-calls", Meetings, Everyone, EVERY, 20261212;
+    MediaNotes => labs(media_notes), "media-notes", Meetings, Everyone, EVERY, 20261212;
+    LongDictation => labs(long_dictation), "long-dictation", Meetings, Everyone, EVERY, 20261212;
     CancelAnyMode => labs(cancel_any_mode), "cancel-any-mode", Shortcuts, Everyone, EVERY, 20261210;
     MeetingRetranscribe => labs(meeting_retranscribe), "meeting-retranscribe", Meetings, Everyone, EVERY, 20261210;
     ShortcutPicksMode => labs(shortcut_picks_mode), "shortcut-picks-mode", Shortcuts, Everyone, MACOS, 20261210;

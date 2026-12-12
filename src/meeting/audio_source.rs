@@ -63,7 +63,36 @@ pub(crate) enum SourceChoice {
 /// reads it as it opens and on each route check, so another choice reopens
 /// the source mid-recording.
 pub(crate) fn effective() -> SourceChoice {
+    if let Some(choice) = PLAYBACK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return choice.clone();
+    }
     crate::labs::meeting_audio_source().unwrap_or_default()
+}
+
+// The controller owns one recorder. Its system source is opened and
+// polled on separate threads that all consult effective().
+static PLAYBACK: std::sync::Mutex<Option<SourceChoice>> = std::sync::Mutex::new(None);
+
+pub(super) struct PlaybackGuard;
+
+pub(super) fn pin(id: &str, name: &str) -> color_eyre::eyre::Result<PlaybackGuard> {
+    let mut pinned = PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
+    if pinned.is_some() || id.trim().is_empty() {
+        return Err(color_eyre::eyre::eyre!(
+            "Cannot select this playback source"
+        ));
+    }
+    *pinned = Some(SourceChoice::App {
+        id: id.to_owned(),
+        name: name.to_owned(),
+    });
+    Ok(PlaybackGuard)
+}
+
+impl Drop for PlaybackGuard {
+    fn drop(&mut self) {
+        *PLAYBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl SourceChoice {
@@ -133,6 +162,16 @@ pub(crate) fn output_devices() -> Vec<SourceEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_stays_pinned_even_when_the_app_is_missing() {
+        let pin = pin("player", "Player").unwrap();
+        assert_eq!(effective().app_id(), Some("player"));
+        assert!(!effective().is_all());
+        assert!(super::pin("another", "Another").is_err());
+        drop(pin);
+        assert!(effective().is_all());
+    }
 
     #[test]
     fn a_choice_round_trips_through_json() {

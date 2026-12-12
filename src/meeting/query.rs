@@ -396,10 +396,7 @@ impl Library {
                     status_name(meeting.status)
                 );
             } else {
-                let _ = writeln!(
-                    output,
-                    "No Apple Intelligence notes are stored for this meeting."
-                );
+                let _ = writeln!(output, "No notes are stored for this meeting.");
                 if let Some(error) = &meeting.manifest.notes_error {
                     let _ = writeln!(output, "Last notes attempt failed: {error}");
                 }
@@ -412,7 +409,7 @@ impl Library {
         };
         let _ = writeln!(
             output,
-            "Apple Intelligence title and summary, generated {}{}",
+            "Title and summary, generated {}{}",
             iso_local(notes.generated_at_ms),
             if notes.excerpted() {
                 " from an excerpt of the transcript"
@@ -424,15 +421,15 @@ impl Library {
             let _ = writeln!(output, "Title: {}", notes.title.trim());
         }
         let summary = notes.summary.trim();
-        let _ = writeln!(
-            output,
-            "Summary: {}",
-            if summary.is_empty() {
-                "(none)"
-            } else {
-                summary
-            }
-        );
+        let summary = if summary.is_empty() {
+            "(none)"
+        } else {
+            summary
+        };
+        let _ = writeln!(output, "Summary: {summary}");
+        if let Some(writer) = notes.written_by.as_ref() {
+            let _ = writeln!(output, "{}", super::notes::notes_footer(Some(writer)));
+        }
         let _ = writeln!(
             output,
             "\nThis is only a short model-written overview and may be wrong. Read the transcript \

@@ -307,6 +307,8 @@ pub(super) fn clean_up_note(availability: NotesAvailability) -> Option<String> {
 /// switch turns OpenCode on. Nothing falls back: an unavailable choice stays
 /// chosen and says how to fix it.
 fn summaries_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
+    let external =
+        super::notes_writer::provider_text(tr("Sends the transcript to your OpenCode model"));
     let chosen = ui.settings.meetings.summaries;
     let managed = opencode_managed();
     let mut rows: Vec<CardRow> = Vec::new();
@@ -316,14 +318,18 @@ fn summaries_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
             MeetingSummaries::Off => (tr("No titles or summaries"), p.muted()),
             MeetingSummaries::Mac if notes.is_available() => (notes_description(notes), p.muted()),
             MeetingSummaries::Mac => (notes_description(notes), p.warning()),
-            MeetingSummaries::OpenCode => {
-                (tr("Sends the transcript to your OpenCode model"), p.muted())
-            }
+            MeetingSummaries::OpenCode => (external.as_str(), p.muted()),
         };
         let label = |choice: MeetingSummaries| match choice {
             MeetingSummaries::Off => tr("Off"),
             MeetingSummaries::Mac => tr("On this Mac"),
-            MeetingSummaries::OpenCode => "OpenCode",
+            MeetingSummaries::OpenCode => {
+                if crate::labs::codex() {
+                    "Codex"
+                } else {
+                    "OpenCode"
+                }
+            }
         };
         let options = [
             SummariesOption {
@@ -341,7 +347,7 @@ fn summaries_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
                 detail: Some(if managed {
                     super::managed_note()
                 } else {
-                    tr("Sends the transcript to your OpenCode model")
+                    external.as_str()
                 }),
                 disabled: managed,
             },
@@ -407,7 +413,10 @@ fn summaries_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
                 "meeting-summaries",
                 &icons::SPARKLES,
                 tr("Summaries"),
-                tr("Titles and short summaries. Sends the transcript to your OpenCode model"),
+                super::notes_writer::provider_text(tr(
+                    "Titles and short summaries. Sends the transcript to your OpenCode model",
+                ))
+                .as_str(),
                 chosen == MeetingSummaries::OpenCode,
                 |ui: &mut Ui| {
                     let summaries = match ui.settings.meetings.summaries {
@@ -438,9 +447,9 @@ fn summaries_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
 }
 
 /// One of Summaries' options on a Mac.
-struct SummariesOption {
+struct SummariesOption<'a> {
     choice: MeetingSummaries,
-    detail: Option<&'static str>,
+    detail: Option<&'a str>,
     disabled: bool,
 }
 
@@ -835,6 +844,7 @@ pub(super) fn summary_model_shown(ui: &Ui) -> bool {
         && ui.meetings.view == super::meetings::View::Settings
         && ui.settings.meetings.enabled
         && ui.settings.meetings.summaries == MeetingSummaries::OpenCode
+        && !crate::labs::codex()
         && !opencode_managed()
 }
 

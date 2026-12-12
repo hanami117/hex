@@ -2,8 +2,8 @@
 //! long dictations.
 //!
 //! When a capture has no live stream (for example Unified English with Live
-//! Text off, or a non-streaming GGUF model), short dictations (<5 s) send
-//! nothing until release and take the single-clip offline path untouched. Once
+//! Text off, or a non-streaming GGUF model), short dictations normally send
+//! nothing until release. Fast Cohere also pre-encodes short phrases. Once
 //! the speaker talks past the dictation minimum and pauses cleanly, each
 //! sealed chunk runs through the exact same offline whole-clip decoder on the
 //! single [`TranscriptionEngine`] thread while capture continues. Release then
@@ -74,6 +74,20 @@ impl PauseChunks {
         requests: Arc<AtomicU64>,
         commands: Sender<Command>,
     ) -> Self {
+        use crate::transcription::models::TranscriptionModelId;
+        let fast = crate::labs::feature_on(crate::labs::Feature::CohereFast);
+        let segmenter = match selection.model {
+            TranscriptionModelId::CohereTranscribe2Nano if fast && selection.language == "en" => {
+                PauseSegmenter::for_english_nano()
+            }
+            TranscriptionModelId::CohereTranscribe2
+            | TranscriptionModelId::CohereTranscribe2Nano
+                if fast =>
+            {
+                PauseSegmenter::for_cohere()
+            }
+            _ => PauseSegmenter::for_dictation(),
+        };
         Self {
             id,
             selection,
@@ -84,7 +98,7 @@ impl PauseChunks {
             in_flight: Arc::new(AtomicUsize::new(0)),
             requests,
             commands,
-            segmenter: PauseSegmenter::for_dictation(),
+            segmenter,
             scanned: 0,
             sealed_end: 0,
             submitted: 0,
@@ -134,6 +148,21 @@ impl PauseChunks {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
             }
         }
+    }
+
+    /// Permit Nano to inspect the base tail as it arrives. Only a complete
+    /// pause can submit a chunk, and take_usable rejects any prefix past
+    /// the actual finish if the capture ended early.
+    pub(crate) fn prepare_release(&mut self) -> bool {
+        if self.selection.model
+            == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano
+            && self.selection.language == "en"
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
+        {
+            self.segmenter.expect_end();
+            return true;
+        }
+        false
     }
 
     /// Whether the chunks were encoded against `selection`. A capture whose
@@ -559,8 +588,10 @@ impl Worker {
             )
         };
         let sealed_tail = &clip[finish.sealed_end..];
-        let tail_skipped = sealed_tail.is_empty()
-            || !worth_decoding(detector_heard_nothing(sealed_tail), sealed_tail);
+        // Even without a downloaded VAD, digital silence needs no second
+        // inference. Reuse the verdict when the tail is unchanged.
+        let tail_unheard = crate::transcription::speech_detector::holds_no_speech(sealed_tail);
+        let tail_skipped = sealed_tail.is_empty() || !worth_decoding(tail_unheard, sealed_tail);
         let windows = super::pause_seams::seam_windows(&prefix.texts, !tail_skipped);
         let (prefix, tail_start) = if windows.is_empty() {
             (prefix.texts, finish.sealed_end)
@@ -591,9 +622,7 @@ impl Worker {
                 }
             }
         };
-        let tail = clip[tail_start..].to_vec();
-        let tail_ms = tail.len() / 16;
-        let unheard = !tail.is_empty() && detector_heard_nothing(&tail);
+        let tail_ms = (clip.len() - tail_start) / 16;
         if tail_skipped {
             let text = join_transcripts(prefix, "", &terms);
             let finish_ms = started.elapsed().as_millis() as u64;
@@ -622,7 +651,13 @@ impl Worker {
             job.finish(Err(reason));
             return;
         };
-        let tail = trim_leading_silence(tail);
+        let tail = &clip[tail_start..];
+        let unheard = if tail_start == finish.sealed_end {
+            tail_unheard
+        } else {
+            detector_heard_nothing(tail)
+        };
+        let tail = trim_leading_silence(tail.to_vec());
         let result = crate::transcription::gguf_session::with_job_cancel(&job.cancel, || {
             offline(model, tail)
         })
@@ -828,6 +863,26 @@ mod tests {
             join_transcripts(vec!["I said".into()], "\"3 items\".", &[]),
             "I said \"3 items\"."
         );
+    }
+
+    #[test]
+    fn nano_uses_the_release_tail_without_splitting_continuing_speech() {
+        crate::labs::apply(&crate::app_settings::LabsSettings {
+            cohere_fast: true,
+            ..Default::default()
+        });
+        let (tx, _rx) = mpsc::channel();
+        let mut nano = selection();
+        nano.model = TranscriptionModelId::CohereTranscribe2Nano;
+        let mut chunks = PauseChunks::new(1, nano, Arc::default(), tx);
+        let audio = utterance(&[(1_100, 100)], -75.0);
+        chunks.observe(&audio[..1_000 * 16]);
+        assert!(chunks.prepare_release());
+        chunks.observe(&audio[..1_180 * 16]);
+        assert_eq!(chunks.submitted_chunks(), 0);
+        chunks.observe(&audio);
+        assert_eq!(chunks.sealed_end(), 1_150 * 16);
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
     }
 
     #[test]

@@ -4,6 +4,16 @@
 
 use super::*;
 
+pub(crate) fn nano_cpu(model: crate::transcription::models::TranscriptionModelId) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && model == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano
+        && feature_on(Feature::CohereFast)
+}
+
+pub(crate) fn codex() -> bool {
+    feature_on(Feature::Codex)
+}
+
 /// Live text: provisional words beside the HUD (read as each dictation starts).
 pub fn live_text() -> bool {
     feature_on(Feature::LiveText)

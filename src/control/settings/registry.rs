@@ -430,6 +430,31 @@ pub(super) const KEYS: &[Key] = &[
          \"misheard as\" spellings after a whole-clip run; off, they ignore the vocabulary",
     ),
     key(
+        "labs.cohere_fast",
+        Kind::Bool,
+        "Labs: Decode at shorter pauses and apply your vocabulary with Cohere 2 and Nano",
+    ),
+    key(
+        "labs.codex",
+        Kind::Bool,
+        "Labs: Use Codex GPT-6 Luna (low) for enabled AI rewrites and external meeting summaries",
+    ),
+    key(
+        "labs.muted_calls",
+        Kind::Bool,
+        "Labs: Detect supported meetings from playback even when your microphone is off",
+    ),
+    key(
+        "labs.media_notes",
+        Kind::Bool,
+        "Labs: Offer to record playing videos and podcasts for notes without your microphone",
+    ),
+    key(
+        "labs.long_dictation",
+        Kind::Bool,
+        "Labs: Record microphone-only sessions for hours in Meetings",
+    ),
+    key(
         "labs.sound_alike_vocabulary",
         Kind::Bool,
         "Labs: after a whole-clip run, names and split compounds a transcript spelled another way \

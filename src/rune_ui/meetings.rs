@@ -245,7 +245,7 @@ fn apple_intelligence_here(ui: &Ui) -> bool {
 }
 
 /// What writes the notes now, as the generator picks it.
-fn notes_running_label(ui: &Ui) -> &'static str {
+fn notes_running_label(ui: &Ui) -> String {
     NotesWriter::for_choice(ui.settings.meetings.summaries, apple_intelligence_here(ui))
         .running_label()
 }
@@ -631,6 +631,18 @@ fn recording_action(ui: &Ui, p: Paint) -> El {
             |ui: &mut Ui, _| start(ui),
         ),
     };
+    let action = if crate::labs::feature_on(crate::labs::Feature::LongDictation)
+        && active.is_none()
+        && !pane.start_pending
+    {
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(long_dictation(p))
+            .child(action)
+    } else {
+        action
+    };
     // Importing is a second way in, never a competing main action.
     if ui.platform.caps.meeting_import && active.is_none() && !pane.start_pending {
         return row()
@@ -1013,14 +1025,36 @@ fn empty_state(ui: &Ui, p: Paint) -> El {
                 .wrap()
                 .w(300.0),
         )
-        .child(row().key("cta").mt(12.0).child(button(
-            p,
-            "start-meeting",
-            tr("Start recording"),
-            ButtonKind::Primary,
-            |ui: &mut Ui, _| start(ui),
-        )))
+        .child(
+            row()
+                .key("cta")
+                .mt(12.0)
+                .gap(8.0)
+                .children(
+                    crate::labs::feature_on(crate::labs::Feature::LongDictation)
+                        .then(|| long_dictation(p)),
+                )
+                .child(button(
+                    p,
+                    "start-meeting",
+                    tr("Start recording"),
+                    ButtonKind::Primary,
+                    |ui: &mut Ui, _| start(ui),
+                )),
+        )
         .child(setup::kept_note(ui, p).mt(METRICS.row_px))
+}
+
+fn long_dictation(p: Paint) -> El {
+    button(
+        p,
+        "long-dictation",
+        tr("Long dictation"),
+        ButtonKind::Secondary,
+        |ui: &mut Ui, _| {
+            ui.meetings.start_pending = ask(ui, MeetingRequest::LongDictation);
+        },
+    )
 }
 
 /// The pane's notice while System Audio Recording is off, with

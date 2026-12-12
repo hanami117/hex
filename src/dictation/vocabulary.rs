@@ -515,8 +515,8 @@ pub(crate) fn correct_spellings_only(
 /// terms, which nobody chose) a whole-clip transcript's names and split
 /// compounds are spelled as. `None` while the lab or the boost is off or the
 /// list is empty.
-fn sound_alike_terms() -> Option<Vec<String>> {
-    if !crate::labs::sound_alike_vocabulary()
+fn sound_alike_terms(cohere: bool) -> Option<Vec<String>> {
+    if !(cohere || crate::labs::sound_alike_vocabulary())
         || VocabularyBoost::from_index(BOOST.load(Ordering::Relaxed)) == VocabularyBoost::Off
     {
         return None;
@@ -533,8 +533,12 @@ fn sound_alike_terms() -> Option<Vec<String>> {
 /// after its model's own biasing and "sounds like" spellings. The text and
 /// its segments are corrected in context; each timed word alone, so it only
 /// takes a same-spelling name and keeps its times.
-pub(crate) fn correct_sound_alikes(transcript: &mut transcribe_cpp::Transcript, language: &str) {
-    let Some(terms) = sound_alike_terms() else {
+pub(crate) fn correct_sound_alikes(
+    transcript: &mut transcribe_cpp::Transcript,
+    language: &str,
+    cohere: bool,
+) {
+    let Some(terms) = sound_alike_terms(cohere) else {
         return;
     };
     let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
@@ -556,7 +560,7 @@ pub(crate) fn correct_sound_alikes_in(
     transcript: &mut crate::transcription::transcript::Transcript,
     language: &str,
 ) {
-    let Some(terms) = sound_alike_terms() else {
+    let Some(terms) = sound_alike_terms(false) else {
         return;
     };
     let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
@@ -579,13 +583,13 @@ fn sound_alike_texts<'a>(
     segments: impl Iterator<Item = &'a mut String>,
     words: impl Iterator<Item = &'a mut String>,
 ) {
-    use crate::dictation::sound_alike::apply;
-    *text = apply(terms, text, language);
+    let vocabulary = crate::dictation::sound_alike::Matcher::new(terms, language);
+    *text = vocabulary.apply(text);
     for segment in segments {
-        *segment = apply(terms, segment, language);
+        *segment = vocabulary.apply(segment);
     }
     for word in words {
-        *word = apply(terms, word, language);
+        *word = vocabulary.apply(word);
     }
 }
 

@@ -95,12 +95,16 @@ pub enum MeetingSource {
     Gong,
     CoderPad,
     Karat,
+    Media,
+    LongDictation,
 }
 
 impl MeetingSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Manual => "Meeting",
+            Self::Media => "Media notes",
+            Self::LongDictation => "Long dictation",
             Self::GoogleMeet => "Google Meet",
             Self::Banshee => "Banshee",
             Self::Zoom => "Zoom",

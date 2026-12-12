@@ -149,12 +149,24 @@ impl MeetingCandidate {
     }
 
     pub fn recording_start(&self) -> crate::meeting::MeetingStart {
+        use crate::meeting::RecordingTracks;
         crate::meeting::MeetingStart {
+            tracks: match self.source {
+                MeetingSource::LongDictation => RecordingTracks::Microphone,
+                MeetingSource::Media => RecordingTracks::Playback {
+                    id: self.application.clone().unwrap_or_default(),
+                    name: self.application_name.clone().unwrap_or_default(),
+                },
+                _ => RecordingTracks::Call,
+            },
             title: self.named.then(|| self.title.clone()),
             app: self.app_label(),
             application: self.application.clone(),
             calendar: None,
-            title_source: if self.source == MeetingSource::Manual {
+            title_source: if matches!(
+                self.source,
+                MeetingSource::Manual | MeetingSource::LongDictation
+            ) {
                 crate::meeting::TitleSource::User
             } else {
                 crate::meeting::TitleSource::Call
@@ -166,6 +178,7 @@ impl MeetingCandidate {
     fn app_label(&self) -> Option<String> {
         match self.source {
             MeetingSource::Manual => None,
+            MeetingSource::Media => self.application_name.clone(),
             MeetingSource::BrowserCall => self
                 .site
                 .clone()
@@ -199,6 +212,12 @@ impl MeetingCandidate {
     /// name Settings lists them under; a Teams page is the Teams app's
     /// service, so it carries the app's key.
     pub fn provider(&self) -> Option<MeetingProvider> {
+        if matches!(
+            self.source,
+            MeetingSource::Media | MeetingSource::LongDictation
+        ) {
+            return None;
+        }
         if self.source == MeetingSource::BrowserCall {
             let key = self
                 .site
@@ -250,6 +269,10 @@ impl MeetingCandidate {
     /// page keeps an answer other than Ask saved for its own earlier host key;
     /// an Ask there no longer shadows the desktop app's answer.
     fn own_policy(&self, choices: &[MeetingProviderChoice]) -> Option<MeetingPolicy> {
+        // Playback always requires a click, including in an Always record browser.
+        if self.source == MeetingSource::Media {
+            return Some(MeetingPolicy::Ask);
+        }
         let chosen = |key: Option<&str>| {
             let key = key?;
             choices
@@ -275,6 +298,9 @@ impl MeetingCandidate {
     }
 
     fn required_stability(&self) -> Duration {
+        if self.source == MeetingSource::Media {
+            return Duration::from_secs(5);
+        }
         if requires_long_stability(self.source, self.site.as_deref()) {
             BROWSER_STABLE_FOR
         } else {
@@ -697,7 +723,7 @@ fn context_matches_browser(
     }
 }
 
-fn candidate(source: MeetingSource, identity: &str, title: &str) -> MeetingCandidate {
+pub(super) fn candidate(source: MeetingSource, identity: &str, title: &str) -> MeetingCandidate {
     MeetingCandidate {
         key: opaque_key(source, identity),
         title: if title.is_empty() {

@@ -142,8 +142,12 @@ fn steps(ui: &Ui, mode: &DictationMode) -> Vec<Step> {
     }
     if mode.post_processing.enabled {
         steps.push(Step {
-            title: tr("Rewrite with OpenCode").into(),
-            detail: mode.post_processing.model.clone(),
+            title: super::notes_writer::provider_text(tr("Rewrite with OpenCode")),
+            detail: if crate::labs::codex() {
+                Some("GPT-6 Luna · low".into())
+            } else {
+                mode.post_processing.model.clone()
+            },
             runner: Runner::Rewrite,
         });
     }

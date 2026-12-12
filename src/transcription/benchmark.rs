@@ -545,6 +545,124 @@ mod tests {
 
     use super::*;
 
+    /// Replay 16 kHz fixtures through capture and the real engine queue.
+    /// Time from simulated key-up, including the microphone tail but excluding
+    /// device latency, optional AI rewrites and paste. Set HEX_BENCH_FAST=1
+    /// for Fast Cohere and HEX_BENCH_GAP_MS=0 to release on the last word.
+    #[test]
+    #[ignore = "requires HEX_COHERE_MODEL pointing to the Nano GGUF"]
+    fn english_nano_release() {
+        use crate::audio::CaptureInstant;
+        use crate::dictation::vocabulary::{self, VocabularyBoost, VocabularyEntry};
+        use crate::dictation::{DictationCapture, Finish, POST_RELEASE_TAIL, ReleaseTail};
+        use crate::transcription::engine::{Offline, TranscriptionEngine};
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+        use crate::transcription::{Transcriber, WarmTranscriber};
+        use std::time::Duration;
+
+        let root = Path::new("tests/fixtures/vocabulary");
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+        let entries = manifest
+            .vocabulary
+            .iter()
+            .map(|term| VocabularyEntry {
+                term: term.clone(),
+                sounds_like: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let selection = TranscriptionSelection {
+            model: TranscriptionModelId::CohereTranscribe2Nano,
+            language: "en".into(),
+        };
+        let path = PathBuf::from(std::env::var_os("HEX_COHERE_MODEL").unwrap());
+        let fast = std::env::var("HEX_BENCH_FAST").as_deref() == Ok("1");
+        let gap_ms = std::env::var("HEX_BENCH_GAP_MS")
+            .map(|value| value.parse::<usize>().unwrap())
+            .unwrap_or(200);
+        assert!(gap_ms <= 1000 && gap_ms.is_multiple_of(20));
+        crate::labs::apply(&crate::app_settings::LabsSettings {
+            cohere_fast: fast,
+            ..Default::default()
+        });
+        vocabulary::apply(&entries, VocabularyBoost::Normal);
+        let mut model = Parakeet::load_selected_fixture(&path, &selection).unwrap();
+        model.prewarm().unwrap();
+        let engine = TranscriptionEngine::start(WarmTranscriber::serving(Transcriber::Gguf(
+            Box::new(model),
+        )))
+        .unwrap();
+        let mut times = Vec::new();
+        let mut quality = Quality::default();
+        let mut sealed = 0;
+        for definition in manifest.clips {
+            let clip = load_clip(root, definition).unwrap();
+            let mut samples = clip.samples.clone();
+            let end = samples.iter().rposition(|s| s.abs() >= 0.0001).unwrap() + 1;
+            samples.resize(end.div_ceil(320) * 320 + gap_ms * 16, 0.0);
+            let mut capture = DictationCapture::new(16_000);
+            let mut through = CaptureInstant::ZERO;
+            capture.start(through);
+            let frame = Duration::from_millis(20);
+            let frames = samples.len() / 320;
+            let replay = Instant::now();
+            for (index, audio) in samples.chunks_exact(320).enumerate() {
+                // Only pace the last 400 ms. Earlier work still has to finish
+                // on the same single engine thread before the answer returns.
+                let due = frame * (index + 1).saturating_sub(frames.saturating_sub(20)) as u32;
+                std::thread::sleep(due.saturating_sub(replay.elapsed()));
+                through = through + frame;
+                capture.ingest(audio, through);
+                if capture.become_intentional(through) {
+                    capture.begin_stream(&engine);
+                }
+            }
+            let release = Instant::now();
+            let released_at = through;
+            capture.limit_stream_to(released_at, POST_RELEASE_TAIL);
+            let tail = loop {
+                if let ReleaseTail::Through(tail) =
+                    capture.release_tail(released_at, Duration::ZERO)
+                {
+                    break tail;
+                }
+                through = through + frame;
+                let due = through.duration_since(released_at);
+                assert!(due <= Duration::from_secs(1));
+                std::thread::sleep(due.saturating_sub(release.elapsed()));
+                capture.ingest(&[0.0; 320], through);
+            };
+            let Finish::Transcribe(mut captured) = capture.finish_with_tail(released_at, tail)
+            else {
+                panic!("fixture was discarded");
+            };
+            let chunks = captured.take_pause_chunks().unwrap();
+            sealed += usize::from(chunks.submitted_chunks() > 0);
+            let samples = captured.into_transcription_samples();
+            let selected = selection.clone();
+            let offline: Offline = Box::new(move |model, samples| {
+                model
+                    .activate(&selected)
+                    .and_then(|model| model.transcribe_with_language(samples))
+                    .map_err(|error| error.to_string())
+            });
+            let result = engine
+                .finish_with_chunks(None, Some(chunks), samples, offline)
+                .unwrap()
+                .wait()
+                .unwrap();
+            times.push(elapsed_ms(release));
+            quality.record(&clip, &result.text, &manifest.vocabulary);
+        }
+        eprintln!(
+            "English Nano fast={fast} gap_ms={gap_ms} sealed={sealed} median_ms={} p95_ms={} quality={}",
+            percentile(&times, 0.50),
+            percentile(&times, 0.95),
+            quality.report()
+        );
+        assert_eq!(times.len(), quality.clips);
+    }
+
     #[test]
     fn word_error_rate_normalizes_case_and_punctuation() {
         assert_eq!(

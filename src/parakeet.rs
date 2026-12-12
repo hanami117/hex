@@ -1231,6 +1231,14 @@ impl Parakeet {
         Self::load_from(model_path, false, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_selected_fixture(
+        path: &std::path::Path,
+        selection: &TranscriptionSelection,
+    ) -> Result<Self> {
+        Self::load_from(path, false, Some(selection))
+    }
+
     fn load_from(
         model_path: &std::path::Path,
         diagnostics: bool,
@@ -1241,10 +1249,26 @@ impl Parakeet {
         } else {
             transcribe_cpp::disable_logging();
         }
+        // Nano's small, serial decoder can spend more time synchronizing
+        // Metal dispatches than computing. Use the ARM CPU kernels for this
+        // experiment. Benchmarks can supply a renamed GGUF without a selection.
+        let nano_cpu = match selection {
+            Some(selected) => crate::labs::nano_cpu(selected.model),
+            None => {
+                crate::labs::nano_cpu(TranscriptionModelId::CohereTranscribe2Nano)
+                    && crate::transcription::gguf_header::read(model_path).is_ok_and(|header| {
+                        header.string("stt.variant") == Some("cohere-transcribe-2.0-nano")
+                    })
+            }
+        };
         let model = Model::load_with(
             model_path,
             &ModelOptions {
-                backend: Backend::Metal,
+                backend: if nano_cpu {
+                    Backend::Cpu
+                } else {
+                    Backend::Metal
+                },
                 ..Default::default()
             },
         )
@@ -1255,7 +1279,7 @@ impl Parakeet {
             )
         })?;
         let device = model.device()?;
-        if device.kind != "metal" {
+        if !nano_cpu && device.kind != "metal" {
             return Err(eyre!(
                 "transcription model selected {} ({}) instead of Metal",
                 device.kind,

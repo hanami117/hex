@@ -189,7 +189,7 @@ pub(super) fn reads_vocabulary(ui: &Ui, def: &ModelDefinition) -> bool {
         VocabularyUse::Bias => {
             ui.settings.vocabulary_boost != crate::dictation::vocabulary::VocabularyBoost::Off
         }
-        VocabularyUse::None => false,
+        VocabularyUse::None => crate::rune_ui::vocabulary::cohere_vocabulary(ui, def.id),
     }
 }
 

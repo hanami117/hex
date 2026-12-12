@@ -1193,6 +1193,71 @@
       "title": "Sound-alike vocabulary"
     },
     {
+      "added": "2026-12-12",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "cohere-fast",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Decode at shorter pauses and apply your vocabulary with Cohere 2 and Nano",
+      "title": "Fast Cohere dictation"
+    },
+    {
+      "added": "2026-12-12",
+      "group": "dictation",
+      "groupTitle": "Dictation",
+      "id": "codex",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Use Codex GPT-6 Luna (low) for enabled AI rewrites and external meeting summaries",
+      "title": "Codex"
+    },
+    {
+      "added": "2026-12-12",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "muted-calls",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Detect supported meetings from playback even when your microphone is off",
+      "title": "Muted calls"
+    },
+    {
+      "added": "2026-12-12",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "media-notes",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Offer to record playing videos and podcasts for notes without your microphone",
+      "title": "Media notes"
+    },
+    {
+      "added": "2026-12-12",
+      "group": "meetings",
+      "groupTitle": "Meetings",
+      "id": "long-dictation",
+      "oses": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "summary": "Record microphone-only sessions for hours in Meetings",
+      "title": "Long dictation"
+    },
+    {
       "added": "2026-12-10",
       "group": "shortcuts",
       "groupTitle": "Shortcuts",

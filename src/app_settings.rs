@@ -123,6 +123,7 @@ static CAPTURE_ON: AtomicBool = AtomicBool::new(false);
 struct RuntimeTranscriptionSelection {
     revision: u64,
     selection: TranscriptionSelection,
+    nano_cpu: bool,
 }
 
 #[derive(Default)]
@@ -946,8 +947,7 @@ impl AppSettings {
             runtime: self.runtime_hotkeys(),
             settings: Some(Arc::new(self.clone())),
         };
-        // An import that can't run stays saved; the listener runs the
-        // default model until it is fixed.
+        // Keep unavailable imports saved while the listener runs the default.
         set_transcription_selection(&crate::transcription::custom_models::runnable(
             &self.transcription,
         ));
@@ -1308,9 +1308,11 @@ pub fn microphone_selection() -> (u64, Option<String>) {
 }
 
 fn set_transcription_selection(selection: &TranscriptionSelection) {
+    let nano_cpu = crate::labs::nano_cpu(selection.model);
     let state = TRANSCRIPTION_SELECTION.get_or_init(Default::default);
     let mut state = state.write().unwrap_or_else(|error| error.into_inner());
-    if state.selection != *selection {
+    if state.selection != *selection || state.nano_cpu != nano_cpu {
+        state.nano_cpu = nano_cpu;
         state.revision = state.revision.wrapping_add(1);
         state.selection = selection.clone();
     }

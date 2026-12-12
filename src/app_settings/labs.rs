@@ -414,6 +414,11 @@ pub struct LabsSettings {
     /// another way take their Vocabulary spelling (Labs › Sound-alike
     /// vocabulary).
     pub sound_alike_vocabulary: bool,
+    pub cohere_fast: bool,
+    pub codex: bool,
+    pub muted_calls: bool,
+    pub media_notes: bool,
+    pub long_dictation: bool,
     /// Auto picks only among `auto_languages` on a model that can be
     /// limited (Labs › Only my languages).
     pub only_my_languages: bool,
@@ -732,6 +737,11 @@ impl Default for LabsSettings {
             vocabulary_menu: false,
             vocabulary_spellings: false,
             sound_alike_vocabulary: false,
+            cohere_fast: false,
+            codex: false,
+            muted_calls: false,
+            media_notes: false,
+            long_dictation: false,
             only_my_languages: false,
             auto_languages: Vec::new(),
             annotate_agent_tools: false,

@@ -37,7 +37,11 @@ impl SnoozedCall {
     fn from_candidate(candidate: &MeetingCandidate, now: Instant) -> Self {
         Self {
             key: candidate.key.clone(),
-            application: candidate.application.clone(),
+            // A dismissed video must never snooze a call in the same browser.
+            application: candidate
+                .application
+                .clone()
+                .filter(|_| candidate.source != MeetingSource::Media),
             call: candidate.call.clone(),
             last_present: now,
         }
@@ -387,7 +391,8 @@ impl MeetingDetector {
         let SwitchedState::Pending(switched) = &mut self.switched else {
             return Some(candidate);
         };
-        if candidate.application.is_none()
+        if candidate.source == MeetingSource::Media
+            || candidate.application.is_none()
             || candidate.application != switched.candidate.application
         {
             return Some(candidate);

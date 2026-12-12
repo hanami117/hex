@@ -145,6 +145,35 @@ pub struct PauseSegmenter {
 }
 
 impl PauseSegmenter {
+    /// Nano can finish a short English phrase during a normal release gap.
+    /// Leave 80 ms on each side and never cut just because time elapsed.
+    pub(crate) fn for_english_nano() -> Self {
+        Self::with_thresholds(
+            Duration::from_millis(800),
+            Duration::from_millis(160),
+            Duration::from_secs(6),
+            Duration::from_millis(160),
+        )
+    }
+
+    /// Key-up is a stronger end signal than an ordinary gap between words.
+    /// Keep the current noise floor and speech history as the tail arrives.
+    pub(crate) fn expect_end(&mut self) {
+        self.thresholds.pause = Duration::from_millis(100);
+        self.thresholds.long_piece_pause = self.thresholds.pause;
+    }
+
+    /// Start decoding while the speaker thinks, keeping at least 120 ms
+    /// either side of a cut. Never force a cut through continuous speech.
+    pub(crate) fn for_cohere() -> Self {
+        Self::with_thresholds(
+            Duration::from_millis(1200),
+            Duration::from_millis(320),
+            Duration::from_secs(6),
+            Duration::from_millis(240),
+        )
+    }
+
     /// A segmenter tuned for dictations: leaves short dictations (<5 s)
     /// whole and seals completed chunks at natural pauses so they can decode
     /// offline while the speaker keeps talking.
@@ -293,6 +322,26 @@ pub(crate) mod tests {
 
     fn ms(samples: usize) -> usize {
         samples * 1_000 / SAMPLE_RATE
+    }
+
+    #[test]
+    fn nano_starts_during_release_but_keeps_short_word_gaps() {
+        let audio = utterance(&[(1200, 100), (800, 160)], -75.0);
+        let mut segmenter = PauseSegmenter::for_english_nano();
+        assert_eq!(segmenter.push(&audio[..2100 * 16]), None);
+        assert_eq!(segmenter.push(&audio[2100 * 16..]), Some(2180 * 16));
+    }
+
+    #[test]
+    fn cohere_seals_a_short_phrase_during_a_thinking_pause() {
+        let audio = utterance(&[(1800, 420), (1200, 0)], -75.0);
+        let cut = PauseSegmenter::for_cohere().push(&audio).unwrap();
+        assert!((1800 * 16..2220 * 16).contains(&cut));
+        assert_eq!(PauseSegmenter::for_dictation().push(&audio), None);
+        assert_eq!(
+            PauseSegmenter::for_cohere().push(&utterance(&[(8000, 0)], -75.0)),
+            None
+        );
     }
 
     #[test]
