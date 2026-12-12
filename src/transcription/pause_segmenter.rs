@@ -159,6 +159,11 @@ impl PauseSegmenter {
     /// Key-up is a stronger end signal than an ordinary gap between words.
     /// Keep the current noise floor and speech history as the tail arrives.
     pub(crate) fn expect_end(&mut self) {
+        // A short command can overlap the tail too. Only relax the first
+        // piece on release, keeping the full pause and speech checks.
+        if self.piece_start == 0 {
+            self.thresholds.minimum_piece = Duration::from_millis(300);
+        }
         self.thresholds.pause = Duration::from_millis(100);
         self.thresholds.long_piece_pause = self.thresholds.pause;
     }
@@ -322,6 +327,20 @@ pub(crate) mod tests {
 
     fn ms(samples: usize) -> usize {
         samples * 1_000 / SAMPLE_RATE
+    }
+
+    #[test]
+    fn nano_short_command_needs_release_and_a_complete_pause() {
+        let audio = utterance(&[(420, 100)], -75.0);
+        let mut nano = PauseSegmenter::for_english_nano();
+        assert_eq!(nano.push(&audio[..420 * 16]), None);
+        nano.expect_end();
+        assert_eq!(nano.push(&audio[420 * 16..500 * 16]), None);
+        assert_eq!(nano.push(&audio[500 * 16..]), Some(470 * 16));
+        assert_eq!(PauseSegmenter::for_english_nano().push(&audio), None);
+        let mut silence = PauseSegmenter::for_english_nano();
+        silence.expect_end();
+        assert_eq!(silence.push(&[0.0; 16000]), None);
     }
 
     #[test]

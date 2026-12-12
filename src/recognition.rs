@@ -301,6 +301,7 @@ pub fn listen(
         indicator.send(DictationIndicatorEvent::Holding(true));
     }
 
+    let mut next_input = None;
     while !shutdown.load(Ordering::Relaxed) {
         release = warm_release.reconcile(&input, release);
         #[cfg(hex_capture)]
@@ -874,7 +875,10 @@ pub fn listen(
                 host.shortcut_at(action, CaptureInstant::now(), &input);
             }
         }
-        while let Ok(observed) = input_monitor.events.try_recv() {
+        while let Some(observed) = next_input
+            .take()
+            .or_else(|| input_monitor.events.try_recv().ok())
+        {
             let _acknowledge = input_monitor.acknowledge_after(observed);
             let input_event = observed.event;
             let capture_at = observed.capture_at;
@@ -1264,7 +1268,13 @@ pub fn listen(
         // Every chunk already queued, not one per pass: a pass can take
         // longer than a chunk lasts, and a backlog that overflows leaves the
         // meter only stale audio.
-        for audio in input.recv_ready(Duration::from_millis(20))? {
+        let wait = if programmatic.is_some() {
+            Duration::from_millis(20)
+        } else {
+            next_input = input_monitor.wait_for_edge(input.is_recording());
+            Duration::ZERO
+        };
+        for audio in input.recv_ready(wait)? {
             if let Some(active) = &mut programmatic {
                 if active.last_level.elapsed() >= Duration::from_millis(30) {
                     let _ = active.levels.try_send(level_for(&audio.samples));

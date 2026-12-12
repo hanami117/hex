@@ -492,6 +492,21 @@ impl Scope {
         }
     }
 
+    pub fn snap_stage(&mut self, stage: Stage, visible: bool) {
+        self.opacity.jump(if visible { 1.0 } else { 0.0 });
+        self.scale.jump(1.0);
+        self.softness.jump(0.0);
+        self.fail
+            .jump(if stage == Stage::Failed { 1.0 } else { 0.0 });
+        if stage == Stage::Processing {
+            self.width.jump(self.tuning.processing_width);
+            self.cool.jump(1.0);
+        } else if stage == Stage::Recording {
+            self.width.jump(self.tuning.width);
+            self.cool.jump(0.0);
+        }
+    }
+
     pub fn tune(&mut self, tuning: Tuning) {
         self.tuning = tuning.clamped();
         self.hold = Hold::Middle;
