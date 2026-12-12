@@ -251,6 +251,18 @@ impl OfflineGgufSession {
                 n_threads: 4,
                 ..Default::default()
             }
+        } else if cfg!(target_os = "linux")
+            && model.variant() == "cohere-transcribe-2.0-nano"
+            && model.device()?.kind == "cpu"
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
+        {
+            // ggml counts CPUs in the affinity mask, which can exceed the
+            // container quota. Keep its eight-worker ceiling on larger hosts.
+            transcribe_cpp::SessionOptions {
+                n_threads: std::thread::available_parallelism()
+                    .map_or(0, |cpus| cpus.get().min(8) as i32),
+                ..Default::default()
+            }
         } else {
             session_options(model.device()?.device_type)
         };
