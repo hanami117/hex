@@ -163,12 +163,22 @@ pub(super) fn actions(
     }
     actions.push(action("not-now", tr("Not now"), false, |c| {
         if let State::Offer { candidate, .. } = &c.state {
-            tracing::info!(source = candidate.source.label(), title = %candidate.title, "meeting recording offer dismissed");
+            tracing::info!(
+                source = candidate.source.label(),
+                "meeting recording offer dismissed"
+            );
         }
         c.send(ControllerCommand::Dismiss);
         c.close();
     }));
     actions.push(action("record", tr("Record"), true, Capsule::record_offer));
+    if candidate.source == crate::meeting::detection::MeetingSource::Media {
+        return (
+            tr("Media notes").to_owned(),
+            candidate.offer_title(),
+            actions,
+        );
+    }
     (candidate.offer_title(), String::new(), actions)
 }
 

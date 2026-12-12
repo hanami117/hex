@@ -120,6 +120,7 @@ pub use warning::TrackWarning;
 /// What the recorder knows about a meeting when it starts.
 #[derive(Clone, Debug, Default)]
 pub struct MeetingStart {
+    pub tracks: RecordingTracks,
     /// An explicit title; otherwise one is derived from the app and time.
     pub title: Option<String>,
     /// The detected call application, such as `Zoom`.
@@ -131,6 +132,17 @@ pub struct MeetingStart {
     pub calendar: Option<MeetingCalendar>,
     /// Where `title` came from; ignored without a title.
     pub title_source: TitleSource,
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum RecordingTracks {
+    #[default]
+    Call,
+    Microphone,
+    Playback {
+        id: String,
+        name: String,
+    },
 }
 
 /// Where a meeting's title came from. Only a title the user typed is never
@@ -206,6 +218,9 @@ fn titled(app: Option<&str>, clock: &str) -> String {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MeetingRequest {
+    LongDictation {
+        title: Option<String>,
+    },
     /// Record a meeting now; `title` names it instead of the default.
     Start {
         title: Option<String>,
@@ -483,7 +498,17 @@ pub fn record(
     ) {
         return Err(eyre!("{} is not installed", transcription_model.name));
     }
-    os::ensure_system_audio()?;
+    let microphone = !matches!(start.tracks, RecordingTracks::Playback { .. });
+    let system = !matches!(start.tracks, RecordingTracks::Microphone);
+    // Hold the same app selection across permission checks, route changes
+    // and supervisor retries. The guard outlives the capture threads.
+    let _playback = match &start.tracks {
+        RecordingTracks::Playback { id, name } => Some(audio_source::pin(id, name)?),
+        _ => None,
+    };
+    if system {
+        os::ensure_system_audio()?;
+    }
     let created_at_ms = now_ms();
     let id = format!("{created_at_ms}-{}", std::process::id());
     let meeting_dir = root()?.join(&id);
@@ -537,7 +562,11 @@ pub fn record(
         calendar: start.calendar,
         title_source: None,
         chapters: Vec::new(),
-        tags: Vec::new(),
+        tags: match start.tracks {
+            RecordingTracks::Call => Vec::new(),
+            RecordingTracks::Microphone => vec!["dictation".into()],
+            RecordingTracks::Playback { .. } => vec!["media".into()],
+        },
         chapters_refined: false,
         retention_applies: true,
         export_sha256: None,
@@ -599,15 +628,19 @@ pub fn record(
         // Each source recovers on its own: losing system audio (for example
         // when ScreenCaptureKit loses its display) never stops the microphone.
         let microphone_warnings = warning::TrackWarnings::new(updates.clone());
-        let microphone_capture = capture::SourceSupervisor::microphone(
-            sink(MeetingSource::Microphone, &microphone_drops),
-            start.application.clone(),
-            microphone_warnings.clone(),
-        );
-        let system_capture = capture::SourceSupervisor::system(
-            sink(MeetingSource::System, &system_drops),
-            start.application.clone(),
-        );
+        let microphone_capture = microphone.then(|| {
+            capture::SourceSupervisor::microphone(
+                sink(MeetingSource::Microphone, &microphone_drops),
+                start.application.clone(),
+                microphone_warnings.clone(),
+            )
+        });
+        let system_capture = system.then(|| {
+            capture::SourceSupervisor::system(
+                sink(MeetingSource::System, &system_drops),
+                start.application.clone(),
+            )
+        });
         manifest.status = MeetingStatus::Recording;
         if let Err(error) = write_manifest(&meeting_dir, &manifest) {
             drop(system_capture);

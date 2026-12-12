@@ -172,8 +172,9 @@ impl Pump {
                 "Transform typed text is Linux only",
             )),
             ControlCommand::Screenshot { pick } => screenshot(pick, reply),
-            ControlCommand::MeetingRecord { title } => self.meeting(false, title, None, reply),
-            ControlCommand::MeetingStop { id } => self.meeting(true, None, id.as_deref(), reply),
+            command @ (ControlCommand::MeetingRecord { .. }
+            | ControlCommand::LongDictation { .. }
+            | ControlCommand::MeetingStop { .. }) => self.meeting(command, reply),
             ControlCommand::MeetingDelete { id } => {
                 Some(control::meeting_deleted(crate::meeting::delete(&id)))
             }
@@ -395,9 +396,7 @@ impl Pump {
 
     fn meeting(
         &mut self,
-        stop: bool,
-        title: Option<String>,
-        expected_id: Option<&str>,
+        command: control::ControlCommand,
         reply: &SyncSender<ControlResponse>,
     ) -> Option<ControlReply> {
         if !crate::app_settings::meetings_enabled() {
@@ -406,7 +405,8 @@ impl Pump {
                 crate::app_settings::meetings_off_reason(),
             ));
         }
-        let request = match control::meetings::plan(&self.meeting_state, stop, title, expected_id) {
+        let stop = matches!(command, control::ControlCommand::MeetingStop { .. });
+        let request = match control::meetings::plan_capture(&self.meeting_state, command) {
             Ok(request) => request,
             Err(reply) => return Some(reply),
         };

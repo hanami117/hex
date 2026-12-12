@@ -455,7 +455,7 @@ fn notes_are_read_and_their_absence_is_explicit() {
     assert!(notes.contains("Read the transcript with get_transcript"));
 
     let missing = library().notes(ROADMAP).unwrap();
-    assert!(missing.contains("No Apple Intelligence notes are stored for this meeting."));
+    assert!(missing.contains("No notes are stored for this meeting."));
     assert!(missing.contains("Last notes attempt failed: Apple Intelligence is not available"));
     assert!(missing.contains("Use get_transcript"));
 

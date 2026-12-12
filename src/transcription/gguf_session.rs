@@ -1,7 +1,6 @@
 //! The `transcribe-cpp` session owner shared by the macOS, Linux, and Windows
-//! GGUF transcribers. It recreates the native session around every run (and
-//! every live stream) so retained scheduler scratch never outlives the
-//! inference that sized it.
+//! GGUF transcribers. Short, successful Fast Cohere runs reuse bounded
+//! scheduler scratch. Larger runs and live streams release it immediately.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -241,7 +240,35 @@ impl OfflineGgufSession {
     }
 
     pub(crate) fn new(model: transcribe_cpp::Model) -> transcribe_cpp::Result<Self> {
-        let options = session_options(model.device()?.device_type);
+        let options = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && model.device()?.kind == "cpu"
+            && model.arch() == "cohere_v2"
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
+        {
+            // Nano's decoder scales well beyond the four performance cores of
+            // a base M1, but saturating every efficiency core costs more than
+            // it wins. Use about two thirds of the machine, bounded to the
+            // 4-8 thread range measured on Apple Silicon.
+            transcribe_cpp::SessionOptions {
+                n_threads: std::thread::available_parallelism()
+                    .map_or(4, |cpus| (cpus.get() * 2 / 3).clamp(4, 8) as i32),
+                ..Default::default()
+            }
+        } else if cfg!(target_os = "linux")
+            && model.variant() == "cohere-transcribe-2.0-nano"
+            && model.device()?.kind == "cpu"
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
+        {
+            // ggml counts CPUs in the affinity mask, which can exceed the
+            // container quota. Keep its eight-worker ceiling on larger hosts.
+            transcribe_cpp::SessionOptions {
+                n_threads: std::thread::available_parallelism()
+                    .map_or(0, |cpus| cpus.get().min(8) as i32),
+                ..Default::default()
+            }
+        } else {
+            session_options(model.device()?.device_type)
+        };
         let session = model.session_with(&options)?;
         let vocabulary = VocabularySlot::of(&model);
         let architecture = model.arch();
@@ -625,10 +652,11 @@ impl OfflineGgufSession {
         // after the run instead, and a model with no vocabulary slot doesn't
         // get the list at all unless its spellings are corrected anyway
         // (Labs › Misheard as for every model).
+        let cohere = self.fast_cohere();
         let correct_spellings = corrects_sounds_like(
             self.vocabulary,
             kind,
-            crate::dictation::vocabulary::corrects_spellings_only(),
+            cohere || crate::dictation::vocabulary::corrects_spellings_only(),
         );
         let result = salvage_recoverable_outcome(session.run(samples, &options), kind).map(
             |mut transcript| {
@@ -660,18 +688,29 @@ impl OfflineGgufSession {
                         .clone()
                         .or_else(|| options.language.clone())
                         .unwrap_or_default();
-                    crate::dictation::vocabulary::correct_sound_alikes(&mut transcript, &language);
+                    crate::dictation::vocabulary::correct_sound_alikes(
+                        &mut transcript,
+                        &language,
+                        cohere,
+                    );
                 }
                 transcript
             },
         );
-        drop(session);
         if result.is_ok()
             || (kind.counts_when_truncated()
                 && matches!(&result, Err(transcribe_cpp::Error::OutputTruncated { .. })))
         {
             self.last_run = Some(Instant::now());
         }
+        let reusable =
+            result.is_ok() || matches!(&result, Err(transcribe_cpp::Error::Aborted { .. }));
+        if cohere && reusable && samples.len() <= 8 * 16_000 {
+            session.clear_cancel_token();
+            self.session = Some(session);
+            return result;
+        }
+        drop(session);
         match self.model.session_with(&self.options) {
             Ok(session) => {
                 self.session = Some(session);
@@ -682,6 +721,11 @@ impl OfflineGgufSession {
                 Err(run_error) => Err(run_error),
             },
         }
+    }
+
+    fn fast_cohere(&self) -> bool {
+        self.architecture == "cohere_v2"
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
     }
 
     /// The audio a whole-clip run gets, and where it starts in `samples`.
@@ -713,6 +757,18 @@ impl OfflineGgufSession {
         options: &transcribe_cpp::RunOptions,
         max_audio_samples: Option<usize>,
     ) -> Result<Heard> {
+        // Cohere normally also runs its CTC head and word alignment. Only
+        // timed callers consume those, and they have a separate entry point.
+        let untimed;
+        let options = if self.fast_cohere() {
+            untimed = transcribe_cpp::RunOptions {
+                timestamps: transcribe_cpp::TimestampKind::None,
+                ..options.clone()
+            };
+            &untimed
+        } else {
+            options
+        };
         let (audio, _) = self.whisper_audio(samples);
         let samples = audio.as_ref();
         let Some(max_samples) =

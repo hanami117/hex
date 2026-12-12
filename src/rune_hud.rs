@@ -561,6 +561,10 @@ impl Hud {
             self.in_classic = false;
             self.classic.reset();
         }
+        #[cfg(target_os = "macos")]
+        if matches!(&event, HudEvent::Finishing | HudEvent::Submitted { .. }) {
+            self.hover.reset(self.this.as_ref());
+        }
         self.model.handle(event, now, self.reduce);
         let active = if classic_on {
             self.classic.active()
@@ -1320,7 +1324,7 @@ impl Compositor<Hud> for HudCompositor {
                 hud.reduce = reduce;
                 let now = Instant::now();
                 if hud.model.active() {
-                    hud.drawn = Some(hud.model.step(now, f.dt as f32, reduce));
+                    hud.drawn = Some(hud.model.step_live(now, f.dt as f32, reduce));
                 }
                 let active = hud.model.active();
                 hud.animating.store(active, Ordering::Release);
@@ -1343,7 +1347,7 @@ impl Compositor<Hud> for HudCompositor {
             let now = Instant::now();
             let dt = f.dt as f32;
             if hud.model.active() {
-                hud.drawn = Some(hud.model.step_with_start(now, dt, reduce, glass_hud));
+                hud.drawn = Some(hud.model.step_live(now, dt, reduce));
             }
             let can_hover = hud.can_hover_lock();
             let hover_was_active = hud.hover.ui_visible();
@@ -1351,7 +1355,7 @@ impl Compositor<Hud> for HudCompositor {
                 hud.hover
                     .step_spring(can_hover, dt, reduce, hud.this.as_ref());
             let hover_is_active = hud.hover.ui_visible();
-            let active = hud.model.active() || hud.hover.animating();
+            let active = hud.model.active();
             hud.animating.store(active, Ordering::Release);
             if !active {
                 let stale_ui = hud.hover.ui_built();

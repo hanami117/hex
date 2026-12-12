@@ -793,8 +793,17 @@ fn report(result: color_eyre::Result<()>) -> u8 {
 fn meetings(command: crate::control::transcript_cli::MeetingsCommand) -> u8 {
     use crate::control::transcript_cli::MeetingsCommand;
     match command {
-        MeetingsCommand::Record { title, output } => {
-            send(ControlCommand::MeetingRecord { title }, output)
+        MeetingsCommand::Record {
+            title,
+            dictation,
+            output,
+        } => {
+            let request = if dictation {
+                ControlCommand::LongDictation { title }
+            } else {
+                ControlCommand::MeetingRecord { title }
+            };
+            send(request, output)
         }
         MeetingsCommand::Stop { id, output } => send(ControlCommand::MeetingStop { id }, output),
         MeetingsCommand::CopyLast { output } => send(ControlCommand::MeetingCopyLast, output),

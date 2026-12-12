@@ -37,6 +37,9 @@ impl LocalMeetings {
         use crate::meeting::MeetingRequest as Controller;
         let failed = |error: color_eyre::Report| format!("{error:#}");
         match request {
+            MeetingRequest::LongDictation => {
+                crate::meeting::runtime::request(Controller::LongDictation { title: None })
+            }
             MeetingRequest::Start => {
                 crate::meeting::runtime::request(Controller::Start { title: None })
             }

@@ -168,6 +168,9 @@ pub enum MeetingsCommand {
     /// Start recording a meeting in the running Hex, visibly, as the menu
     /// bar's Record Meeting does (needs meetings.enabled).
     Record {
+        /// Capture only the microphone for a long dictation (Labs › Long dictation).
+        #[arg(long)]
+        dictation: bool,
         /// The meeting's title (default: the calendar event's, or a
         /// provisional one).
         #[arg(long)]

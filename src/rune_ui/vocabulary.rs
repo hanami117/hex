@@ -296,7 +296,21 @@ fn budget_note(ui: &Ui) -> Option<String> {
 /// spellings corrected after each run (Labs › Misheard as for every model).
 fn spellings_corrected(ui: &Ui) -> bool {
     let model = crate::transcription::models::definition(ui.settings.transcription.model);
-    !model.uses_vocabulary() && crate::labs::Feature::VocabularySpellings.on(&ui.settings)
+    !model.uses_vocabulary()
+        && (crate::labs::Feature::VocabularySpellings.on(&ui.settings)
+            || cohere_vocabulary(ui, model.id))
+}
+
+pub(super) fn cohere_vocabulary(
+    ui: &Ui,
+    model: crate::transcription::models::TranscriptionModelId,
+) -> bool {
+    use crate::transcription::models::TranscriptionModelId;
+    matches!(
+        model,
+        TranscriptionModelId::CohereTranscribe2 | TranscriptionModelId::CohereTranscribe2Nano
+    ) && crate::labs::Feature::CohereFast.on(&ui.settings)
+        && ui.settings.vocabulary_boost != crate::dictation::vocabulary::VocabularyBoost::Off
 }
 
 /// Opens the sheet alone, with an empty row to type into when the list is
@@ -1146,6 +1160,13 @@ mod tests {
             assert_eq!(unused_note(&ui), None, "{model:?}");
             assert_eq!(budget_note(&ui), None, "{model:?}");
         }
+        ui.settings.labs.vocabulary_spellings = false;
+        ui.settings.labs.cohere_fast = true;
+        ui.settings.transcription.model = TranscriptionModelId::CohereTranscribe2Nano;
+        assert_eq!(unused_note(&ui), None);
+        assert_eq!(budget_note(&ui), None);
+        ui.settings.vocabulary_boost = crate::dictation::vocabulary::VocabularyBoost::Off;
+        assert!(unused_note(&ui).is_some());
     }
 
     #[test]

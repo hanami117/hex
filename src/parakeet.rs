@@ -123,7 +123,6 @@ struct ProcessorJob {
 }
 
 /// Pipeline timings carried from inference through output for the final log.
-#[derive(Clone, Copy)]
 struct JobTimings {
     total_started: Instant,
     queue_ms: u128,
@@ -253,6 +252,7 @@ struct WorkerState {
     /// Whether the dictation shortcut, rather than `hex dictation`, started
     /// the capture now recording (Labs › YOLO mode).
     started_by_shortcut: bool,
+    send_gate: Option<crate::dictation::yolo_mode::SendGate>,
 }
 
 impl WorkerState {
@@ -369,8 +369,12 @@ impl DictationWorker {
     /// or a `hex dictation` command. Only a shortcut's paste may send
     /// (Labs › YOLO mode).
     pub fn set_started_by_shortcut(&self, by_shortcut: bool) {
+        let gate = by_shortcut
+            .then(crate::dictation::yolo_mode::SendGate::begin)
+            .flatten();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.started_by_shortcut = by_shortcut;
+        state.send_gate = gate;
     }
 
     #[cfg(hex_capture)]
@@ -444,6 +448,11 @@ impl DictationWorker {
         )
         .then(|| state.return_to.take())
         .flatten();
+        let send_gate = state
+            .send_gate
+            .take()
+            .filter(|_| matches!(target, TranscriptionTarget::Paste) && state.started_by_shortcut)
+            .map(|gate| gate.submitted(released_at.unwrap_or_else(Instant::now)));
         let (Some(engine), Some(jobs), Some(output)) =
             (&self.engine, &self.inference_jobs, &self.output_jobs)
         else {
@@ -456,11 +465,6 @@ impl DictationWorker {
         let language = selection.language.clone();
         let submitted_at = Instant::now();
         let audio_ms = clip.duration_ms();
-        let send_gate = (matches!(target, TranscriptionTarget::Paste) && state.started_by_shortcut)
-            .then(|| {
-                let released_at = released_at.unwrap_or_else(Instant::now);
-                crate::dictation::yolo_mode::SendGate::open_at(released_at)
-            });
         // Words on screen: keep the live stream when the model ignores
         // vocabulary, when a biased stream (Parakeet) compiled the capture's
         // exact screen terms at begin, or when a prompt model has none.
@@ -500,7 +504,7 @@ impl DictationWorker {
                 .activate(&selection)
                 .map_err(|error| error.to_string())?;
             crate::dictation::vocabulary::for_capture(&screen_terms, || {
-                transcriber.transcribe_with_language(samples)
+                transcriber.transcribe_dictation(samples)
             })
             .map_err(|error| error.to_string())
         });
@@ -1231,6 +1235,14 @@ impl Parakeet {
         Self::load_from(model_path, false, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn load_selected_fixture(
+        path: &std::path::Path,
+        selection: &TranscriptionSelection,
+    ) -> Result<Self> {
+        Self::load_from(path, false, Some(selection))
+    }
+
     fn load_from(
         model_path: &std::path::Path,
         diagnostics: bool,
@@ -1241,10 +1253,26 @@ impl Parakeet {
         } else {
             transcribe_cpp::disable_logging();
         }
+        // Nano's small, serial decoder can spend more time synchronizing
+        // Metal dispatches than computing. Use the ARM CPU kernels for this
+        // experiment. Benchmarks can supply a renamed GGUF without a selection.
+        let nano_cpu = match selection {
+            Some(selected) => crate::labs::nano_cpu(selected.model),
+            None => {
+                crate::labs::nano_cpu(TranscriptionModelId::CohereTranscribe2Nano)
+                    && crate::transcription::gguf_header::read(model_path).is_ok_and(|header| {
+                        header.string("stt.variant") == Some("cohere-transcribe-2.0-nano")
+                    })
+            }
+        };
         let model = Model::load_with(
             model_path,
             &ModelOptions {
-                backend: Backend::Metal,
+                backend: if nano_cpu {
+                    Backend::Cpu
+                } else {
+                    Backend::Metal
+                },
                 ..Default::default()
             },
         )
@@ -1255,7 +1283,7 @@ impl Parakeet {
             )
         })?;
         let device = model.device()?;
-        if device.kind != "metal" {
+        if !nano_cpu && device.kind != "metal" {
             return Err(eyre!(
                 "transcription model selected {} ({}) instead of Metal",
                 device.kind,
@@ -1882,6 +1910,7 @@ mod tests {
                 skipped: BTreeSet::new(),
                 return_to: None,
                 started_by_shortcut: false,
+                send_gate: None,
             })),
             inference_worker: None,
             processor_workers: Vec::new(),

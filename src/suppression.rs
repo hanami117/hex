@@ -445,6 +445,13 @@ impl InputMonitor {
             .unwrap_or_else(|error| error.into_inner()) = policy;
     }
 
+    /// Wait on the event tap instead of the microphone so a key wakes
+    /// the listener even when audio is idle. Drain meters every 10 ms.
+    pub fn wait_for_edge(&self, recording: bool) -> Option<ObservedInputEvent> {
+        let timeout = Duration::from_millis(if recording { 10 } else { 20 });
+        self.events.recv_timeout(timeout).ok()
+    }
+
     pub fn pending_events(&self) -> PendingInputEvents {
         self.pending.clone()
     }

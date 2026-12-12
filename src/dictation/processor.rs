@@ -12,6 +12,7 @@ use crate::dictation::numbers::numbers_only;
 use crate::dictation::text_replacements::ReplacementSet;
 use crate::dictation::vocabulary::VocabularyEntry;
 
+mod codex;
 mod generation;
 mod processed;
 mod short_rewrite;
@@ -855,6 +856,9 @@ pub(crate) fn generate_text(
     deadline: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Generated> {
+    if crate::labs::codex() {
+        return codex::generate(prompt, deadline, cancelled);
+    }
     let started = Instant::now();
     let service = generation_service(started, deadline, cancelled)?;
     generate_default_model(prompt, &service, started, deadline, cancelled)
@@ -1366,6 +1370,9 @@ fn generate_cancellable(
     deadline: Duration,
     cancelled: &AtomicBool,
 ) -> Result<Generated> {
+    if crate::labs::codex() {
+        return codex::generate(prompt, deadline, cancelled);
+    }
     let started = Instant::now();
     let service = generation_service(started, deadline, cancelled)?;
     generate_with_candidates(

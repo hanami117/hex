@@ -17,7 +17,7 @@ use crate::dictation::{MAX_RELEASE_TAIL, POST_RELEASE_TAIL};
 use crate::transcription::pause_segmenter::FrameLevel;
 use std::collections::VecDeque;
 
-/// A release always receives fresh audio before an early finish.
+/// Minimum fresh audio unless the decoder has already caught up after a full pause.
 pub(super) const MIN_RELEASE_TAIL: Duration = Duration::from_millis(40);
 const QUIET_BEFORE_RELEASE: usize = 3; // 60 ms, longer than a syllable gap.
 /// Below this, a release has too few frames to tell a finished phrase from a
@@ -231,6 +231,9 @@ impl DictationCapture {
         if let Some(tail) = recording.quiet_release_tail(ended_at, through) {
             return ReleaseTail::Through(tail);
         }
+        if let Some(tail) = recording.speech_end_release_tail(ended_at, through) {
+            return ReleaseTail::Through(tail);
+        }
         if through < ended_at + POST_RELEASE_TAIL {
             return ReleaseTail::Waiting { growing: false };
         }
@@ -299,25 +302,80 @@ impl Recording {
             .take(10) // At most the 200 ms base tail.
             .take_while(|&frame| self.voice.is_quiet(frame))
             .count();
-        if quiet < QUIET_BEFORE_RELEASE {
+        let nano = self.pause_chunks.as_ref().is_some_and(|c| c.speculating());
+        if !nano && quiet < QUIET_BEFORE_RELEASE {
             return None;
         }
         let silence = Duration::from_secs_f64(
             (quiet * VoiceTrack::FRAME) as f64 / f64::from(PARAKEET_SAMPLE_RATE),
         );
-        let tail = POST_RELEASE_TAIL
-            .saturating_sub(silence)
-            .max(MIN_RELEASE_TAIL);
+        // On Mac, Nano can already be decoding the final word. Four
+        // confirmed quiet frames are enough once key-up confirms the end;
+        // without them, fresh audio still has to complete the pause. Any
+        // speech after release takes the full tail path.
+        let required = if nano {
+            Duration::from_millis(80)
+        } else {
+            POST_RELEASE_TAIL
+        };
+        // After a complete verified pause there is nothing left to wait
+        // for: key-up is the end signal, and the speculative decoder is
+        // already running. Still verify every frame through key-up,
+        // including any partially covered frame.
+        let tail = if nano && silence >= required {
+            Duration::ZERO
+        } else {
+            required.saturating_sub(silence).max(MIN_RELEASE_TAIL)
+        };
         if through < ended_at + tail {
             return None;
         }
-        // Include the frame containing the deadline, not just the ones
-        // before it. This covers a partial release frame and resampler lag.
-        let end = self.frame_at(ended_at + tail) + 1;
+        // Keep every frame touching the tail, including partial frames.
+        // At an exact boundary the next frame is entirely outside the clip.
+        let boundary = self.frame_at(ended_at + tail);
+        let exact = self.pre_press + ended_at.duration_since(self.started_at) + tail
+            == Duration::from_millis(boundary as u64 * 20)
+            && self
+                .pause_chunks
+                .as_ref()
+                .is_some_and(|chunks| chunks.fast_english_nano());
+        let end = boundary + usize::from(!exact);
         if end > self.voice.frames() || !(release..end).all(|frame| self.voice.is_quiet(frame)) {
             return None;
         }
         Some(tail)
+    }
+
+    /// Nano's key-up is already an explicit end signal, so speech continuing
+    /// into the tail only needs enough quiet to prove it ended. Four strict
+    /// quiet frames (80 ms) match the release chunker's pause; anything
+    /// louder or ambiguous keeps the ordinary tail path.
+    fn speech_end_release_tail(
+        &self,
+        ended_at: CaptureInstant,
+        through: CaptureInstant,
+    ) -> Option<Duration> {
+        if !self.pause_chunks.as_ref().is_some_and(|c| c.speculating())
+            || !self.voice.heard_speech
+            || self.max_chunk_gap > CHUNK_GAP_TOLERANCE
+        {
+            return None;
+        }
+        let release = self.frame_at(ended_at);
+        let heard = self.voice.frames();
+        let mut quiet = 0;
+        for frame in release..heard {
+            if self.voice.is_quiet(frame) {
+                quiet += 1;
+            } else {
+                quiet = 0;
+            }
+            if quiet == 4 {
+                let tail = self.after(ended_at, frame + 1).max(MIN_RELEASE_TAIL);
+                return (through >= ended_at + tail).then_some(tail);
+            }
+        }
+        None
     }
 }
 

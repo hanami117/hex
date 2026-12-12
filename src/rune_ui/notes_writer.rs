@@ -13,6 +13,14 @@ pub(super) enum NotesWriter {
     OpenCode,
 }
 
+pub(super) fn provider_text(label: &str) -> String {
+    if crate::labs::codex() {
+        label.replace("OpenCode", "Codex")
+    } else {
+        label.to_owned()
+    }
+}
+
 impl NotesWriter {
     /// The writer for a Summaries choice on a computer with (or without)
     /// Apple Intelligence. Summaries › OpenCode always uses OpenCode.
@@ -25,10 +33,12 @@ impl NotesWriter {
     }
 
     /// What a pane or capsule says while this writer writes the notes.
-    pub(super) fn running_label(self) -> &'static str {
+    pub(super) fn running_label(self) -> String {
         match self {
-            Self::AppleIntelligence => tr("Writing a title and summary with Apple Intelligence…"),
-            Self::OpenCode => tr("Writing a title and summary with OpenCode…"),
+            Self::AppleIntelligence => {
+                tr("Writing a title and summary with Apple Intelligence…").to_owned()
+            }
+            Self::OpenCode => provider_text(tr("Writing a title and summary with OpenCode…")),
         }
     }
 }

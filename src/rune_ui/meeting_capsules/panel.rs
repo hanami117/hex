@@ -116,7 +116,7 @@ pub(super) fn ready_summary(manifest: &MeetingManifest) -> Option<(String, bool)
             crate::app_settings::meeting_summaries(),
             apple_intelligence_here(),
         );
-        return Some((writer.running_label().to_owned(), false));
+        return Some((writer.running_label(), false));
     }
     if let Some(summary) = manifest
         .notes

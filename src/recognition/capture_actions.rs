@@ -72,6 +72,11 @@ pub(super) fn handle_hotkey_action(
             emit_state(events, true, device)
         }
         HotkeyAction::Finish => {
+            // Show release before context collection and the adaptive audio
+            // tail. Only Submitted may add a job or change the Caps Lock LED.
+            if let Some(hud) = indicator.hud {
+                hud.send(DictationIndicatorEvent::Finishing);
+            }
             // The capture's own page, or none rather than the last
             // dictation's.
             let context = context.finish(events)?;

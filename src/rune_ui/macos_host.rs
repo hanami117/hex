@@ -618,6 +618,9 @@ impl MacHost {
 
     fn meeting(&mut self, request: MeetingRequest) -> Result<(), String> {
         match request {
+            MeetingRequest::LongDictation => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::LongDictation { title: None }),
             MeetingRequest::Start => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::Start { title: None }),

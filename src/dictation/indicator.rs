@@ -37,6 +37,8 @@ pub enum DictationIndicatorEvent {
     /// mode) rather than hands-free locked/toggle.
     Holding(bool),
     Started,
+    /// The shortcut was released. No job has been accepted yet.
+    Finishing,
     Meter {
         average: f32,
         // Dot scope follows `average`; the window's meters read
@@ -139,6 +141,8 @@ enum HudState {
     Hidden,
     /// Actively capturing audio; earlier accepted jobs may still be running.
     Recording { jobs: BTreeSet<u64> },
+    /// Released, awaiting the capture outcome. Older jobs may finish meanwhile.
+    Finishing { jobs: BTreeSet<u64> },
     /// No active capture, with at least one transcription/processing job in
     /// flight.
     Transcribing { jobs: BTreeSet<u64> },
@@ -159,7 +163,9 @@ enum JobOutcome {
 impl HudState {
     fn take_jobs(&mut self) -> BTreeSet<u64> {
         match self {
-            Self::Recording { jobs } | Self::Transcribing { jobs } => std::mem::take(jobs),
+            Self::Recording { jobs } | Self::Finishing { jobs } | Self::Transcribing { jobs } => {
+                std::mem::take(jobs)
+            }
             Self::Hidden | Self::Completed { .. } | Self::Failed { .. } => BTreeSet::new(),
         }
     }
@@ -167,7 +173,7 @@ impl HudState {
     fn status(&self) -> Option<&'static str> {
         match self {
             Self::Recording { .. } => Some("Recording"),
-            Self::Transcribing { .. } => Some("Transcribing"),
+            Self::Finishing { .. } | Self::Transcribing { .. } => Some("Transcribing"),
             Self::Failed { .. } => Some("Failed"),
             Self::Hidden | Self::Completed { .. } => None,
         }
@@ -177,7 +183,7 @@ impl HudState {
     fn stage(&self) -> Option<Stage> {
         match self {
             Self::Recording { .. } => Some(Stage::Recording),
-            Self::Transcribing { .. } => Some(Stage::Processing),
+            Self::Finishing { .. } | Self::Transcribing { .. } => Some(Stage::Processing),
             Self::Completed { .. } => Some(Stage::Done),
             Self::Failed { .. } => Some(Stage::Failed),
             Self::Hidden => None,
@@ -390,6 +396,14 @@ impl IndicatorModel {
             DictationIndicatorEvent::Meter { average, .. } => {
                 self.loudness = dot_scope::loudness(average);
             }
+            DictationIndicatorEvent::Finishing => {
+                if matches!(self.state, HudState::Recording { .. }) {
+                    self.holding = false;
+                    self.state = HudState::Finishing {
+                        jobs: self.state.take_jobs(),
+                    };
+                }
+            }
             DictationIndicatorEvent::Submitted { job_id } => {
                 self.holding = false;
                 let mut jobs = self.state.take_jobs();
@@ -419,7 +433,7 @@ impl IndicatorModel {
     fn finish_capture(&mut self, now: Instant, failed: bool) {
         self.holding = false;
         match std::mem::replace(&mut self.state, HudState::Hidden) {
-            HudState::Recording { jobs } if !jobs.is_empty() => {
+            HudState::Recording { jobs } | HudState::Finishing { jobs } if !jobs.is_empty() => {
                 self.state = HudState::Transcribing { jobs };
             }
             HudState::Transcribing { jobs } => {
@@ -437,7 +451,7 @@ impl IndicatorModel {
 
     fn finish_job(&mut self, job_id: u64, now: Instant, outcome: JobOutcome) {
         match &mut self.state {
-            HudState::Recording { jobs } => {
+            HudState::Recording { jobs } | HudState::Finishing { jobs } => {
                 jobs.remove(&job_id);
             }
             HudState::Transcribing { jobs } => {
@@ -452,6 +466,14 @@ impl IndicatorModel {
             }
             HudState::Hidden | HudState::Completed { .. } | HudState::Failed { .. } => {}
         }
+    }
+
+    /// Live macOS dictation skips the entrance, morph and done wipe.
+    /// Keep the animated simulation available for previews.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn step_live(&mut self, now: Instant, dt: f32, reduce: bool) -> DotFrame {
+        let live = !self.is_demo();
+        self.advance(now, dt, reduce, live, live)
     }
 
     /// Advances `dt` seconds to `now` and returns what to draw. Once
@@ -470,6 +492,17 @@ impl IndicatorModel {
         reduce: bool,
         crisp_start: bool,
     ) -> DotFrame {
+        self.advance(now, dt, reduce, crisp_start, false)
+    }
+
+    fn advance(
+        &mut self,
+        now: Instant,
+        dt: f32,
+        reduce: bool,
+        crisp_start: bool,
+        instant: bool,
+    ) -> DotFrame {
         self.scope.set_crisp_start(crisp_start);
         let dt = dt.clamp(1.0 / 240.0, 1.0 / 20.0);
         let ears = self.island.is_some_and(|island| island.ears);
@@ -480,7 +513,7 @@ impl IndicatorModel {
         };
         match self.state {
             HudState::Completed { started }
-                if now.saturating_duration_since(started) >= completed_duration =>
+                if instant || now.saturating_duration_since(started) >= completed_duration =>
             {
                 self.state = HudState::Hidden;
             }
@@ -494,6 +527,9 @@ impl IndicatorModel {
         let visible = !matches!(self.state, HudState::Hidden);
         if let Some(stage) = self.state.stage() {
             self.stage = stage;
+        }
+        if instant {
+            self.scope.snap_stage(self.stage, visible);
         }
         let loudness = match &mut self.demo_voice {
             Some(time) => {
@@ -519,6 +555,37 @@ impl IndicatorModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_edges_take_one_frame_even_when_jobs_overlap() {
+        use DictationIndicatorEvent::*;
+        for reduce in [false, true] {
+            let now = Instant::now();
+            let mut model = IndicatorModel::new(Tuning::default(), now);
+            model.handle(Started, now, reduce);
+            let pose = model.step_live(now, 0.0, reduce).pose;
+            assert_eq!((pose.opacity, pose.scale, pose.softness), (1.0, 1.0, 0.0));
+            model.handle(Submitted { job_id: 1 }, now, reduce);
+            model.handle(Started, now, reduce);
+            model.handle(Finishing, now, reduce);
+            model.handle(JobCompleted { job_id: 1 }, now, reduce);
+            assert_eq!(model.status(), Some("Transcribing"));
+            assert_eq!(model.step_live(now, 0.0, reduce).pose.cool, 1.0);
+            model.handle(Submitted { job_id: 2 }, now, reduce);
+            model.handle(JobCompleted { job_id: 2 }, now, reduce);
+            assert_eq!(model.step_live(now, 0.0, reduce).pose.opacity, 0.0);
+            assert!(!model.active());
+            for outcome in [Cancelled, Discarded, Failed { message: None }] {
+                let failed = matches!(outcome, Failed { .. });
+                model.handle(Started, now, reduce);
+                model.handle(Finishing, now, reduce);
+                model.handle(outcome, now, reduce);
+                model.step_live(now, 0.0, reduce);
+                assert_eq!(model.active(), failed);
+                assert_eq!(model.status(), failed.then_some("Failed"));
+            }
+        }
+    }
 
     #[test]
     fn meter_reports_rms_and_peak() {

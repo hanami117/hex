@@ -38,47 +38,78 @@ const MAX_SPAN: usize = 3;
 /// `text` with every name and compound in `terms` written as listed where the
 /// transcript spelled or split it another way. `language` is the dictation's
 /// language code; sound matching is English only, spelling matching is not.
-pub(crate) fn apply(terms: &[&str], text: &str, language: &str) -> String {
-    if text.is_empty() || terms.is_empty() {
-        return text.to_string();
+#[cfg(test)]
+fn apply(terms: &[&str], text: &str, language: &str) -> String {
+    Matcher::new(terms, language).apply(text)
+}
+
+/// Prepare phonetic keys once per transcript, including all timed words.
+pub(crate) struct Matcher<'a> {
+    listed: std::collections::HashSet<String>,
+    names: Vec<Term<'a>>,
+    compounds: Vec<Term<'a>>,
+    english: bool,
+}
+
+impl<'a> Matcher<'a> {
+    pub(crate) fn new(terms: &[&'a str], language: &str) -> Self {
+        let english = language.is_empty()
+            || language.eq_ignore_ascii_case("auto")
+            || language.to_ascii_lowercase().starts_with("en");
+        let listed: std::collections::HashSet<String> = terms
+            .iter()
+            .map(|term| surface(term))
+            .filter(|surface| !surface.is_empty())
+            .collect();
+        let names: Vec<Term> = terms.iter().filter_map(|term| Term::name(term)).collect();
+        let compounds: Vec<Term> = terms
+            .iter()
+            .filter_map(|term| Term::compound(term))
+            .collect();
+        Self {
+            listed,
+            names,
+            compounds,
+            english,
+        }
     }
-    let english = language.is_empty()
-        || language.eq_ignore_ascii_case("auto")
-        || language.to_ascii_lowercase().starts_with("en");
-    let listed: std::collections::HashSet<String> = terms
-        .iter()
-        .map(|term| surface(term))
-        .filter(|surface| !surface.is_empty())
-        .collect();
-    let names: Vec<Term> = terms.iter().filter_map(|term| Term::name(term)).collect();
-    let compounds: Vec<Term> = terms
-        .iter()
-        .filter_map(|term| Term::compound(term))
-        .collect();
-    if names.is_empty() && compounds.is_empty() {
-        return text.to_string();
+
+    pub(crate) fn apply(&self, text: &str) -> String {
+        if text.is_empty() || (self.names.is_empty() && self.compounds.is_empty()) {
+            return text.to_string();
+        }
+        let words = words(text);
+        let mut output = String::with_capacity(text.len());
+        let mut copied = 0;
+        let mut index = 0;
+        while index < words.len() {
+            let found = compound_at(
+                &words,
+                index,
+                text,
+                &self.compounds,
+                &self.listed,
+                self.english,
+            )
+            .or_else(|| {
+                name_at(&words, index, text, &self.names, &self.listed, self.english)
+                    .map(|t| (t, 1))
+            });
+            let Some((term, span)) = found else {
+                index += 1;
+                continue;
+            };
+            let first = &words[index];
+            let last = &words[index + span - 1];
+            output.push_str(&text[copied..first.start]);
+            output.push_str(term);
+            output.push_str(last.possessive);
+            copied = last.end;
+            index += span;
+        }
+        output.push_str(&text[copied..]);
+        output
     }
-    let words = words(text);
-    let mut output = String::with_capacity(text.len());
-    let mut copied = 0;
-    let mut index = 0;
-    while index < words.len() {
-        let found = compound_at(&words, index, text, &compounds, &listed, english)
-            .or_else(|| name_at(&words, index, text, &names, &listed, english).map(|t| (t, 1)));
-        let Some((term, span)) = found else {
-            index += 1;
-            continue;
-        };
-        let first = &words[index];
-        let last = &words[index + span - 1];
-        output.push_str(&text[copied..first.start]);
-        output.push_str(term);
-        output.push_str(last.possessive);
-        copied = last.end;
-        index += span;
-    }
-    output.push_str(&text[copied..]);
-    output
 }
 
 struct Term<'a> {
@@ -244,9 +275,22 @@ fn name_at<'a>(
         previous.stem.chars().next().is_some_and(char::is_uppercase)
             && !starts_sentence(previous.start, text)
     };
-    let sounds_alike = english && !opens && !follows_capital;
+    // At the start of an English sentence, a following modal is evidence
+    // for a subject name. Keep commands ("Scroll down") untouched.
+    let subject = opens
+        && heard.len() >= 6
+        && words.get(index + 1).is_some_and(|next| {
+            matches!(
+                next.stem,
+                "can" | "could" | "should" | "would" | "will" | "must"
+            ) && text[word.end..next.start].trim().is_empty()
+        });
+    let sounds_alike = english && (!opens || subject) && !follows_capital;
     let heard_folded = english.then(|| folded(&heard));
     let heard_key = sounds_alike.then(|| SoundKey::new(&heard));
+    // Mixed-case product names carry a second signal even when one
+    // consonant differs. Require the same capital boundary and one edit.
+    let boundary = inner_capital(stem);
     rank_best(names.iter().filter_map(|term| {
         let same_spelling = match &heard_folded {
             Some(folded) => term.folded == *folded,
@@ -256,12 +300,27 @@ fn name_at<'a>(
             return Some((term.text, 0));
         }
         let key = heard_key.as_ref()?;
+        if boundary.is_some()
+            && boundary == inner_capital(term.text)
+            && edit_distance(&heard, &term.letters, 1).is_some()
+        {
+            return Some((term.text, 2));
+        }
         if term.key != *key {
             return None;
         }
         edit_distance(&heard, &term.letters, MAX_EDITS).map(|edits| (term.text, 1 + edits))
     }))
     .map(|(term, _)| term)
+}
+
+fn inner_capital(word: &str) -> Option<usize> {
+    if !word.is_ascii() || word.len() < 8 {
+        return None;
+    }
+    word.as_bytes()
+        .windows(2)
+        .position(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }
 
 /// The lowest-ranked term, or `None` when two different terms tie for it.
@@ -415,6 +474,10 @@ impl SoundKey {
         }
         let mut end = start;
         while end < w.len() && vowelish(end) {
+            end += 1;
+        }
+        // In "aw" followed by a consonant the w belongs to the vowel.
+        if w.get(start..=end) == Some(b"aw") && w.get(end + 1).is_some_and(|&c| !is_vowel(c)) {
             end += 1;
         }
         let first_vowel = vowel_sound(&w[start..end]);

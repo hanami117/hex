@@ -36,6 +36,7 @@ mod calendar_sync;
 mod call_end;
 mod call_switch;
 mod import;
+mod playback;
 mod publication;
 
 use browser_probe::BrowserWatch;
@@ -327,6 +328,7 @@ pub(crate) fn controller_loop(
     let mut reminders = Reminders::default();
     let mut observed_microphone_apps = Vec::new();
     let mut browser = BrowserWatch::live();
+    let mut playback = playback::Playback::default();
     let mut pending_finals = PendingFinals::new();
     let mut expiry = MeetingExpiry::default();
     tracing::info!("meeting watcher started");
@@ -344,6 +346,11 @@ pub(crate) fn controller_loop(
             .try_iter()
             .take(8)
             .map(|request| match request {
+                MeetingRequest::LongDictation { title } => {
+                    let mut candidate = MeetingCandidate::manual_titled(title);
+                    candidate.source = MeetingSource::LongDictation;
+                    ControllerCommand::Record(candidate, None)
+                }
                 MeetingRequest::Start { title } => {
                     ControllerCommand::Record(MeetingCandidate::manual_titled(title), None)
                 }
@@ -391,6 +398,7 @@ pub(crate) fn controller_loop(
                 &mut detector,
                 &mut observed_microphone_apps,
                 &mut browser,
+                &mut playback,
                 &mut seen_calls,
                 &choices,
                 crate::app_settings::meeting_default_policy(),
@@ -586,6 +594,10 @@ fn handle_command(
         ControllerCommand::Record(candidate, offer)
             if recording.is_none() && (offer.is_none() || offer == detector.open_offer()) =>
         {
+            if !playback::enabled(candidate.source) {
+                detector.withdraw_offer();
+                return;
+            }
             tracing::info!(
                 source = candidate.source.label(),
                 application = candidate.application.as_deref(),
@@ -930,6 +942,12 @@ impl Reminders {
     /// earlier loop, so starting never waits on EventKit.
     fn start_for(&self, candidate: &MeetingCandidate) -> Start {
         let mut start = Start::from_candidate(candidate);
+        if matches!(
+            candidate.source,
+            MeetingSource::LongDictation | MeetingSource::Media
+        ) {
+            return start;
+        }
         // The call service the recording knows: the app or website it was
         // detected in, or the call app a manual recording found on the
         // microphone. A manual recording with neither matches by time alone.
@@ -1003,7 +1021,6 @@ fn start_recording(
     if automatic {
         tracing::info!(
             source = start.app_label,
-            title = start.title,
             "meeting recording started automatically"
         );
     }
@@ -1017,7 +1034,11 @@ fn start_recording(
     // microphone instead of one it detected.
     let (application, app_label) = match start.watched {
         Some((application, label)) => (Some(application), label),
-        None => (start.meeting.application.clone(), start.app_label.clone()),
+        None if matches!(start.meeting.tracks, meeting::RecordingTracks::Call) => {
+            (start.meeting.application.clone(), start.app_label.clone())
+        }
+        // Playback has a source app but no call whose end we should watch.
+        None => (None, start.app_label.clone()),
     };
     let call_switch = CallSwitch::with_kept(start.call, start.switched_from);
     let meeting_start = start.meeting;
@@ -1314,6 +1335,7 @@ fn detect_meeting(
     detector: &mut MeetingDetector,
     observed_microphone_apps: &mut Vec<(i32, String)>,
     browser: &mut BrowserWatch,
+    playback: &mut playback::Playback,
     seen_calls: &mut crate::meeting::seen_calls::SeenCalls,
     choices: &[crate::app_settings::MeetingProviderChoice],
     default: crate::app_settings::MeetingPolicy,
@@ -1372,14 +1394,16 @@ fn detect_meeting(
         candidate = Some(found);
         break;
     }
+    let candidate = candidate.or_else(|| playback.candidate(observed_microphone_apps, detector));
     let detection = detector.detect(candidate, choices, default);
-    if let Some(Detection::Offer(seen) | Detection::Record(seen)) = &detection {
+    if let Some(Detection::Offer(seen) | Detection::Record(seen)) = &detection
+        && seen.source != MeetingSource::Media
+    {
         seen_calls.note(seen, crate::calendar::wall_clock_ms());
     }
     if let Some(Detection::Offer(candidate)) = &detection {
         tracing::info!(
             source = candidate.source.label(),
-            title = candidate.title,
             "meeting recording offer triggered"
         );
     }

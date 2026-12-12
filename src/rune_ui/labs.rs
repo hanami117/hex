@@ -731,10 +731,15 @@ fn rows(ui: &Ui) -> Vec<Row> {
         rows.push(row(Feature::MeetingTags, None));
         rows.push(row(Feature::MeetingRetranscribe, None));
         rows.push(row(Feature::SpeakerDiarization, None));
+        rows.push(row(Feature::MutedCalls, None));
+        rows.push(row(Feature::MediaNotes, None));
+        rows.push(row(Feature::LongDictation, None));
     }
     rows.push(row(Feature::VocabularyFiles, Some(&BOOK)));
     rows.push(row(Feature::VocabularySpellings, None));
     rows.push(row(Feature::SoundAlikeVocabulary, None));
+    rows.push(row(Feature::CohereFast, None));
+    rows.push(row(Feature::Codex, None));
     // macOS's menu-bar menu offers it, right under Speech Model.
     if caps.os == super::platform::Os::Macos {
         rows.push(row(Feature::VocabularyMenu, None));

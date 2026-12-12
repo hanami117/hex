@@ -118,6 +118,10 @@ pub enum ControlCommand {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pick: bool,
     },
+    LongDictation {
+        #[serde(default)]
+        title: Option<String>,
+    },
     MeetingRecord {
         #[serde(default)]
         title: Option<String>,

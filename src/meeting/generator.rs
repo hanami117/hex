@@ -32,6 +32,9 @@ pub struct GeneratedNotes {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "writer", rename_all = "snake_case")]
 pub enum NotesWriter {
+    Codex {
+        model: String,
+    },
     AppleIntelligence,
     #[serde(rename = "opencode")]
     OpenCode {
@@ -94,7 +97,7 @@ fn writer() -> Result<Writer, String> {
     decide(
         crate::app_settings::meeting_summaries(),
         on_this_mac,
-        crate::desktop::opencode_service::running,
+        || crate::labs::codex() || crate::desktop::opencode_service::running(),
     )
 }
 
@@ -180,8 +183,13 @@ pub(crate) fn generate_notes(
                 timeout,
             )?;
             Ok(GeneratedNotes {
-                written_by: Some(NotesWriter::OpenCode {
-                    model: model.map(|model| format!("{}/{}", model.provider, model.id)),
+                written_by: Some(match model {
+                    Some(model) if model.provider == "codex" => {
+                        NotesWriter::Codex { model: model.id }
+                    }
+                    model => NotesWriter::OpenCode {
+                        model: model.map(|model| format!("{}/{}", model.provider, model.id)),
+                    },
                 }),
                 ..notes
             })
@@ -306,6 +314,9 @@ pub(crate) fn parse_model(saved: &str) -> Option<(&str, &str)> {
 /// The model meeting notes must use: the saved `provider/model`, when it
 /// is valid.
 fn summary_model() -> Option<Model> {
+    if crate::labs::codex() {
+        return None;
+    }
     let saved = SUMMARY_MODEL
         .read()
         .unwrap_or_else(|error| error.into_inner())
@@ -327,12 +338,12 @@ fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, GenerationError> {
         (Some(start), Some(end)) if start < end => &text[start..=end],
         _ => {
             return Err(GenerationError::Failed(
-                "OpenCode answered without JSON".into(),
+                "The notes writer answered without JSON".into(),
             ));
         }
     };
     serde_json::from_str(object).map_err(|error| {
-        GenerationError::Failed(format!("OpenCode answered invalid JSON: {error}"))
+        GenerationError::Failed(format!("The notes writer answered invalid JSON: {error}"))
     })
 }
 

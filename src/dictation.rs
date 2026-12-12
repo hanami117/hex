@@ -733,16 +733,38 @@ impl Recording {
     const CHUNK_SIZE: usize = 1024;
 
     fn new(started_at: CaptureInstant, source_rate: u32) -> Self {
-        Self::try_new(started_at, source_rate).expect("microphone sample rate must be resampleable")
+        // An exact 10 ms input block avoids buffering a second block
+        // when the FFT rounds a 1024-sample request up to a whole ratio.
+        let fast = cfg!(target_os = "macos")
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
+            && crate::labs::nano_cpu(crate::app_settings::transcription_selection().1.model);
+        #[cfg(test)]
+        let fast = (fast || std::env::var("HEX_BENCH_FAST").as_deref() == Ok("1"))
+            && std::env::var_os("HEX_BENCH_BASELINE").is_none();
+        let block = if fast && matches!(source_rate, 24_000 | 44_100 | 48_000) {
+            source_rate as usize / 100
+        } else {
+            Self::CHUNK_SIZE
+        };
+        Self::with_block(started_at, source_rate, block)
+            .expect("microphone sample rate must be resampleable")
     }
 
     fn try_new(started_at: CaptureInstant, source_rate: u32) -> Result<Self, String> {
+        Self::with_block(started_at, source_rate, Self::CHUNK_SIZE)
+    }
+
+    fn with_block(
+        started_at: CaptureInstant,
+        source_rate: u32,
+        block: usize,
+    ) -> Result<Self, String> {
         let resampler = (source_rate != PARAKEET_SAMPLE_RATE)
             .then(|| {
                 Fft::new_custom(
                     source_rate as usize,
                     PARAKEET_SAMPLE_RATE as usize,
-                    Self::CHUNK_SIZE,
+                    block,
                     1,
                     1,
                     WindowFunction::BlackmanHarris2,
@@ -766,7 +788,7 @@ impl Recording {
             skip_samples: 0,
             press_lead_ms: None,
             max_chunk_gap: Duration::ZERO,
-            input_buffer: Vec::with_capacity(Self::CHUNK_SIZE),
+            input_buffer: Vec::with_capacity(block),
             resampler,
             stream: None,
             pause_chunks: None,
@@ -805,13 +827,12 @@ impl Recording {
         self.source_samples += accepted;
         if let Some(resampler) = &mut self.resampler {
             let max_buf = MAX_RECORDING_SAMPLES + resampler.output_delay();
+            let block = resampler.input_frames_next();
             while !samples.is_empty() {
-                let take = samples
-                    .len()
-                    .min(Self::CHUNK_SIZE - self.input_buffer.len());
+                let take = samples.len().min(block - self.input_buffer.len());
                 self.input_buffer.extend_from_slice(&samples[..take]);
                 samples = &samples[take..];
-                if self.input_buffer.len() == Self::CHUNK_SIZE {
+                if self.input_buffer.len() == block {
                     let out = resample_chunk(resampler, &self.input_buffer, false);
                     let room = max_buf.saturating_sub(self.samples.len());
                     self.samples.extend_from_slice(&out[..out.len().min(room)]);
@@ -1310,7 +1331,11 @@ impl DictationCapture {
     /// first run's practice, or Stop phrase), and only for display or Stop
     /// phrase's matching. The finished clip's transcript replaces it.
     pub fn take_partial(&mut self) -> Option<Partial> {
-        self.recording.as_mut()?.stream.as_mut()?.take_partial()
+        let recording = self.recording.as_mut()?;
+        match &mut recording.stream {
+            Some(stream) => stream.take_partial(),
+            None => recording.pause_chunks.as_mut()?.take_preview(),
+        }
     }
 
     /// Shows the live text on the HUDs when it changed and Labs › Live text
@@ -1366,9 +1391,23 @@ impl DictationCapture {
         }
         recording.stream = None;
         recording.stream = engine.begin_ignoring_head(recording.head_ignored());
+        let show = crate::labs::live_text() || crate::dictation::live_text::board_demanded();
+        recording.show_live_text = recording.stream.is_some() && show;
+        if recording.stream.is_none() {
+            recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
+            if cfg!(target_os = "macos")
+                && show
+                && let Some(chunks) = &mut recording.pause_chunks
+                && chunks.fast_english_nano()
+            {
+                chunks.enable_preview();
+                recording.show_live_text = true;
+            }
+        }
         // The capture retries the stream on each audio chunk; say once, and
         // only when it would have shown live words, why there is none.
         if recording.stream.is_none()
+            && !recording.show_live_text
             && !recording.stream_refusal_logged
             && (crate::labs::live_text() || crate::dictation::live_text::demanded())
         {
@@ -1380,11 +1419,6 @@ impl DictationCapture {
                 "no live stream has opened yet; provisional words show only if one opens later"
             );
         }
-        if recording.stream.is_none() {
-            recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
-        }
-        recording.show_live_text = recording.stream.is_some()
-            && (crate::labs::live_text() || crate::dictation::live_text::board_demanded());
         recording.feed_stream();
     }
 
@@ -1452,9 +1486,26 @@ impl DictationCapture {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        let through = recording.pre_press
-            + ended_at.duration_since(recording.started_at)
-            + tail.min(release_tail::MIN_RELEASE_TAIL);
+        // Nano can inspect the tail while the owner is still draining it,
+        // including a word that continues past the base tail. This grants
+        // no extra capture time. take_usable rejects cuts beyond the clip.
+        let delay = recording.resampler.as_ref().map_or(0, Fft::output_delay);
+        let recorded = &recording.samples[delay.min(recording.samples.len())..];
+        let lookahead = if recording
+            .pause_chunks
+            .as_deref_mut()
+            .is_some_and(|chunks| chunks.prepare_release(recorded))
+        {
+            if tail == POST_RELEASE_TAIL {
+                MAX_RELEASE_TAIL
+            } else {
+                tail.min(MAX_RELEASE_TAIL)
+            }
+        } else {
+            tail.min(release_tail::MIN_RELEASE_TAIL)
+        };
+        let through =
+            recording.pre_press + ended_at.duration_since(recording.started_at) + lookahead;
         recording.feed_limit = Some(samples_for(through, PARAKEET_SAMPLE_RATE));
     }
 
@@ -2911,6 +2962,109 @@ mod tests {
             capture.cancel();
             let _ = commands.try_iter().count();
         }
+    }
+
+    #[test]
+    fn nano_quiet_tail_waits_only_for_frames_touching_the_clip() {
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+        crate::labs::apply(&crate::app_settings::LabsSettings {
+            cohere_fast: true,
+            ..Default::default()
+        });
+        let (engine, _commands) = TranscriptionEngine::for_test_with_selection(
+            TranscriptionSelection {
+                model: TranscriptionModelId::CohereTranscribe2Nano,
+                language: "en".into(),
+            },
+            false,
+        );
+        let mut capture = DictationCapture::new(16_000);
+        let start = capture_time();
+        capture.start(start);
+        let sound = voice(-800.0, -320.0);
+        for i in 0..52 {
+            let through = start + Duration::from_millis((i + 1) * 20);
+            let samples: Vec<_> = (0..320)
+                .map(|n| sound((i * 320 + n) as f64 / 16.0 - 1000.0))
+                .collect();
+            capture.ingest(&samples, through);
+            if capture.become_intentional(through) {
+                capture.begin_stream(&engine);
+            }
+        }
+        let stop = start + Duration::from_secs(1);
+        let decision = capture.release_tail(stop, Duration::ZERO);
+        // Even with enough quiet to finish at key-up, the frame containing
+        // key-up must be fully classified. New energy in that frame still
+        // blocks the cut.
+        capture.ingest(&[0.0; 16], stop + Duration::from_millis(41));
+        let partial = capture.release_tail(stop + Duration::from_millis(41), Duration::ZERO);
+        capture.ingest(&[0.25; 304], stop + Duration::from_millis(60));
+        let renewed = capture.release_tail(stop + Duration::from_millis(41), Duration::ZERO);
+        crate::labs::apply(&Default::default());
+        assert_eq!(decision, ReleaseTail::Through(Duration::ZERO));
+        assert!(matches!(partial, ReleaseTail::Waiting { .. }));
+        assert!(matches!(renewed, ReleaseTail::Waiting { .. }));
+    }
+
+    #[test]
+    fn nano_can_seal_the_last_word_during_a_growing_tail() {
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+        crate::labs::apply(&crate::app_settings::LabsSettings {
+            cohere_fast: true,
+            ..Default::default()
+        });
+        let (engine, _commands) = TranscriptionEngine::for_test_with_selection(
+            TranscriptionSelection {
+                model: TranscriptionModelId::CohereTranscribe2Nano,
+                language: "en".into(),
+            },
+            false,
+        );
+        let mut capture = DictationCapture::new(16_000);
+        let start = capture_time();
+        let stop = start + Duration::from_secs(1);
+        capture.start(start);
+        let sound = voice(-800.0, 320.0);
+        let mut sealed = None;
+        for i in 0..80 {
+            let through = start + Duration::from_millis((i + 1) * 20);
+            let samples: Vec<_> = (0..320)
+                .map(|n| sound((i * 320 + n) as f64 / 16.0 - 1000.0))
+                .collect();
+            capture.ingest(&samples, through);
+            if capture.become_intentional(through) {
+                capture.begin_stream(&engine);
+            }
+            if through == stop {
+                capture.limit_stream_to(stop, POST_RELEASE_TAIL);
+            }
+            if through < stop {
+                continue;
+            }
+            let chunks = capture
+                .recording
+                .as_ref()
+                .unwrap()
+                .pause_chunks
+                .as_ref()
+                .unwrap();
+            if chunks.submitted_chunks() != 0 && sealed.is_none() {
+                assert!(through >= stop + Duration::from_millis(400));
+                sealed = Some(chunks.sealed_end());
+            }
+            if let ReleaseTail::Through(tail) = capture.release_tail(stop, Duration::ZERO) {
+                let Finish::Transcribe(clip) = capture.finish_with_tail(stop, tail) else {
+                    panic!("lost the last word")
+                };
+                let cut = sealed.expect("the last word should already be queued");
+                assert!(cut > 1320 * 16 && cut <= clip.samples.len());
+                assert!(clip.samples[cut..].iter().all(|&s| s == 0.0));
+                crate::labs::apply(&Default::default());
+                return;
+            }
+        }
+        panic!("tail did not finish");
     }
 
     #[test]

@@ -318,6 +318,12 @@ impl ClassicModel {
                     self.target_peak = self.auto.level(peak, CAPSULE_NOISE_FLOOR);
                 }
             }
+            DictationIndicatorEvent::Finishing => {
+                if self.capturing {
+                    self.phase = Phase::Transcribing;
+                    self.phase_started = now;
+                }
+            }
             DictationIndicatorEvent::Submitted { job_id } => {
                 self.capturing = false;
                 self.editing = false;
@@ -373,6 +379,9 @@ impl ClassicModel {
     }
 
     fn show_pipeline(&mut self, now: Instant) {
+        if self.capturing && self.phase == Phase::Transcribing {
+            return; // A previous job changed while this capture drains.
+        }
         let Some(phase) = active_phase(self.capturing, self.jobs.len()) else {
             return;
         };
@@ -416,7 +425,17 @@ impl ClassicModel {
         self.post_processing.v = 0.0;
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
     pub(crate) fn step(&mut self, now: Instant, dt: f32, reduce: bool) -> ClassicFrame {
+        self.advance(now, dt, reduce, false)
+    }
+
+    fn advance(&mut self, now: Instant, dt: f32, reduce: bool, instant: bool) -> ClassicFrame {
+        let instant = instant && self.demo_voice.is_none();
+        if instant && (self.completion_pending || self.phase == Phase::Cancelled) {
+            self.phase = Phase::Hidden;
+            self.completion_pending = false;
+        }
         let dt = dt.clamp(1.0 / 240.0, 1.0 / 20.0);
         if self.completion_pending
             && now.saturating_duration_since(self.phase_started) >= PROCESSING_MORPH_DURATION
@@ -491,12 +510,16 @@ impl ClassicModel {
         self.average
             .step_to(self.target_average, meter_average_spec, dt);
         self.peak.step_to(self.target_peak, meter_peak_spec, dt);
-        if reduce {
+        if reduce || instant {
             self.width.jump(target_width);
             self.processing.jump(target_processing);
             self.post_processing.jump(target_post_processing);
-            self.opacity
-                .step_to(if visible { 1.0 } else { 0.0 }, REDUCED_FADE, dt);
+            let alpha = if visible { 1.0 } else { 0.0 };
+            if instant {
+                self.opacity.jump(alpha);
+            } else {
+                self.opacity.step_to(alpha, REDUCED_FADE, dt);
+            }
             self.visual_scale.jump(1.0);
             self.softness.jump(0.0);
         } else {
@@ -533,7 +556,11 @@ impl ClassicModel {
             peak: self.peak.x.clamp(0.0, 1.0),
             processing: self.processing.x.clamp(0.0, 1.0),
             post_processing: self.post_processing.x.clamp(0.0, 1.0),
-            capturing: if self.capturing { 1.0 } else { 0.0 },
+            capturing: if self.phase == Phase::Recording {
+                1.0
+            } else {
+                0.0
+            },
             editing: if self.editing { 1.0 } else { 0.0 },
             queued_count: if self.capturing {
                 self.jobs.len() as f32
@@ -554,7 +581,11 @@ impl ClassicModel {
             } else {
                 0.0
             },
-            recording_flash: recording_flash_for(self.phase, self.editing, elapsed),
+            recording_flash: if instant {
+                0.0
+            } else {
+                recording_flash_for(self.phase, self.editing, elapsed)
+            },
         };
 
         let exit_spec = if reduce {
@@ -657,7 +688,9 @@ pub(super) fn render(compositor: &mut HudCompositor, f: &mut Frame<'_, Hud>, tar
     hud.reduce = reduce;
     if !hud.in_classic {
         hud.in_classic = true;
-        hud.classic.adopt(&hud.model, now, reduce);
+        if !hud.classic.active() {
+            hud.classic.adopt(&hud.model, now, reduce);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -670,7 +703,7 @@ pub(super) fn render(compositor: &mut HudCompositor, f: &mut Frame<'_, Hud>, tar
         let drawn = hud
             .classic
             .active()
-            .then(|| hud.classic.step(now, f.dt as f32, reduce));
+            .then(|| hud.classic.advance(now, f.dt as f32, reduce, true));
         let active = hud.classic.active();
         hud.animating.store(active, Ordering::Release);
         if !active {
@@ -756,6 +789,23 @@ mod tests {
                 model.step(at, 1.0 / 60.0, false)
             })
             .collect()
+    }
+
+    #[test]
+    fn live_classic_skips_flash_morph_and_completion_hold() {
+        use DictationIndicatorEvent::*;
+        let now = Instant::now();
+        let mut model = ClassicModel::new(now);
+        model.handle(&Started, now, false);
+        let first = model.advance(now, 0.0, false, true);
+        assert_eq!((first.opacity, first.recording_flash), (1.0, 0.0));
+        model.handle(&Finishing, now, false);
+        let stop = model.advance(now, 0.0, false, true);
+        assert_eq!((stop.capturing, stop.processing), (0.0, 1.0));
+        model.handle(&Submitted { job_id: 1 }, now, false);
+        model.handle(&JobCompleted { job_id: 1 }, now, false);
+        assert_eq!(model.advance(now, 0.0, false, true).opacity, 0.0);
+        assert!(!model.active());
     }
 
     #[test]

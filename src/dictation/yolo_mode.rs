@@ -79,10 +79,10 @@ impl Drop for ReturnWindow {
 }
 
 /// Whether a submitted dictation may still press Return: no Escape since it
-/// was submitted.
-#[derive(Clone, Copy, Debug)]
+/// started.
 #[cfg(target_os = "macos")]
 pub struct SendGate {
+    target: SendTarget,
     escapes: &'static AtomicU64,
     seen: u64,
     /// When the shortcut was released: Return goes [`RETURN_DELAY`] after
@@ -93,18 +93,94 @@ pub struct SendGate {
 }
 
 #[cfg(target_os = "macos")]
+enum SendTarget {
+    Field(i32, crate::accessibility::PasteFocus),
+    #[cfg(test)]
+    Fake,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn verified_insertion(actual: Option<&str>, inserted: &str) -> bool {
+    !inserted.trim().is_empty() && actual == Some(inserted)
+}
+
+#[cfg(target_os = "macos")]
 impl SendGate {
+    /// Bind the opt-in at the starting shortcut, before another field can
+    /// become the destination during inference. Never read its contents here.
+    pub fn begin() -> Option<Self> {
+        use crate::dictation::context::{frontmost_other_application, frontmost_pid};
+        let apps = crate::labs::yolo_mode_apps()?;
+        let pid = frontmost_pid()?;
+        let (app, bundle) = frontmost_other_application()?;
+        if !in_app(&apps, Some(&app), bundle.as_deref()) {
+            return None;
+        }
+        let field = crate::accessibility::PasteFocus::capture(pid)?;
+        let now = Instant::now();
+        Some(Self {
+            target: SendTarget::Field(pid, field),
+            escapes: &ESCAPES,
+            seen: ESCAPES.load(Ordering::Acquire),
+            released_at: now,
+            submitted_at: now,
+        })
+    }
+
+    pub fn submitted(mut self, released: Instant) -> Self {
+        self.submitted_at = Instant::now();
+        self.released_at = released.min(self.submitted_at);
+        self
+    }
+
+    /// Do not send an existing draft. An unreadable value also leaves
+    /// the paste unsent. A different or protected field blocks the paste.
+    pub fn before_paste(&self) -> Result<bool, &'static str> {
+        match &self.target {
+            SendTarget::Field(pid, field) => {
+                if crate::dictation::context::frontmost_pid() != Some(*pid)
+                    || !field.ordinary_editor()
+                {
+                    return Err("dictation target changed or is protected");
+                }
+                Ok(field.field_text().as_deref() == Some(""))
+            }
+            #[cfg(test)]
+            SendTarget::Fake => Ok(true),
+        }
+    }
+
+    pub fn landed(&self, inserted: &str, generation: u64) -> bool {
+        use crate::dictation::context::{frontmost_other_application, frontmost_pid};
+        match &self.target {
+            SendTarget::Field(pid, field) => {
+                crate::paste::paste_generation() == generation
+                    && frontmost_other_application()
+                        .is_some_and(|(app, bundle)| sends(Some(&app), bundle.as_deref()))
+                    && field.ordinary_editor()
+                    && verified_insertion(field.field_text().as_deref(), inserted)
+                    && field.unchanged()
+                    && frontmost_pid() == Some(*pid)
+            }
+            #[cfg(test)]
+            SendTarget::Fake => !inserted.trim().is_empty(),
+        }
+    }
+
+    #[cfg(test)]
     /// The gate of a dictation released at `released_at` and submitted now.
     pub fn open_at(released_at: Instant) -> Self {
         Self::on(&ESCAPES, released_at.min(Instant::now()), Instant::now())
     }
 
+    #[cfg(test)]
     pub(crate) fn on(
         escapes: &'static AtomicU64,
         released_at: Instant,
         submitted_at: Instant,
     ) -> Self {
         Self {
+            target: SendTarget::Fake,
             escapes,
             seen: escapes.load(Ordering::Acquire),
             released_at,
@@ -112,20 +188,20 @@ impl SendGate {
         }
     }
 
-    pub fn submitted_at(self) -> Instant {
+    pub fn submitted_at(&self) -> Instant {
         self.submitted_at
     }
 
     /// When Return may go after a paste whose ⌘V went at `pasted_at`: at
     /// least `SETTLE` after it and no sooner than [`RETURN_DELAY`] after
     /// the release.
-    pub fn send_at(self, pasted_at: Instant) -> Instant {
+    pub fn send_at(&self, pasted_at: Instant) -> Instant {
         (self.released_at + RETURN_DELAY).max(pasted_at + SETTLE)
     }
 
-    /// Whether an Escape came since submission, which keeps Return from
+    /// Whether an Escape came since capture began, which keeps Return from
     /// going.
-    pub fn escaped(self) -> bool {
+    pub fn escaped(&self) -> bool {
         self.escapes.load(Ordering::Acquire) != self.seen
     }
 }
@@ -204,6 +280,21 @@ mod tests {
         assert_eq!(PENDING.load(Ordering::Acquire), 1);
         drop(second);
         assert_eq!(PENDING.load(Ordering::Acquire), 0, "Escape passes again");
+    }
+
+    #[test]
+    fn return_requires_the_exact_nonempty_insertion() {
+        assert!(verified_insertion(Some("hello"), "hello"));
+        for value in [
+            None,
+            Some(""),
+            Some("hell"),
+            Some("hellohello"),
+            Some("draft hello"),
+        ] {
+            assert!(!verified_insertion(value, "hello"));
+        }
+        assert!(!verified_insertion(Some("  "), "  "));
     }
 
     #[test]

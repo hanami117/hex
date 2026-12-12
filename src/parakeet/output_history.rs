@@ -112,6 +112,12 @@ impl<F: FnMut(&str, PasteMode) -> Result<String>> OutputAdapter for MacOutputAda
         if !matches!(mode, PasteMode::CopyOnly) {
             crate::paste::ensure_keystroke_access().map_err(|error| error.to_string())?;
         }
+        // Reactivating a previous app must never re-enable automatic Return.
+        let send = send
+            && self
+                .send_gate
+                .as_ref()
+                .is_some_and(|gate| !gate.escaped() && matches!(gate.before_paste(), Ok(true)));
         // Labs › Return to app: the app the capture started in comes back
         // first. When it can't, nothing is pasted; the shared delivery policy
         // keeps the text for Paste last dictation and skips History.
@@ -124,6 +130,12 @@ impl<F: FnMut(&str, PasteMode) -> Result<String>> OutputAdapter for MacOutputAda
             );
             return Err(error.to_string());
         }
+        let send = match &self.send_gate {
+            Some(gate) if !matches!(mode, PasteMode::CopyOnly) => {
+                gate.before_paste()? && send && !gate.escaped()
+            }
+            _ => false,
+        };
         let started = Instant::now();
         let pasted = (self.paste)(text, mode).map_err(|error| error.to_string())?;
         // The paste returns once ⌘V went, so this is when Return's settle

@@ -137,6 +137,9 @@ impl SpeechFrames {
 pub struct PauseSegmenter {
     thresholds: Thresholds,
     speech: SpeechFrames,
+    // Independent speech detector on a rumble-filtered copy, only for
+    // Nano's short English gaps. It may veto a cut, never force one.
+    rumble_guard: Option<(SpeechFrames, f32)>,
     frame: Vec<f32>,
     position: usize,
     piece_start: usize,
@@ -145,6 +148,42 @@ pub struct PauseSegmenter {
 }
 
 impl PauseSegmenter {
+    /// Nano can finish a short English phrase during a normal release gap.
+    /// Leave 80 ms on each side and never cut just because time elapsed.
+    pub(crate) fn for_english_nano() -> Self {
+        let mut detector = Self::with_thresholds(
+            Duration::from_millis(800),
+            Duration::from_millis(160),
+            Duration::from_secs(6),
+            Duration::from_millis(160),
+        );
+        detector.rumble_guard = Some((SpeechFrames::default(), 0.0));
+        detector
+    }
+
+    /// Key-up is a stronger end signal than an ordinary gap between words.
+    /// Keep the current noise floor and speech history as the tail arrives.
+    pub(crate) fn expect_end(&mut self) {
+        // A short command can overlap the tail too. Only relax the first
+        // piece on release, keeping the full pause and speech checks.
+        if self.piece_start == 0 {
+            self.thresholds.minimum_piece = Duration::from_millis(300);
+        }
+        self.thresholds.pause = Duration::from_millis(80);
+        self.thresholds.long_piece_pause = self.thresholds.pause;
+    }
+
+    /// Start decoding while the speaker thinks, keeping at least 120 ms
+    /// either side of a cut. Never force a cut through continuous speech.
+    pub(crate) fn for_cohere() -> Self {
+        Self::with_thresholds(
+            Duration::from_millis(1200),
+            Duration::from_millis(320),
+            Duration::from_secs(6),
+            Duration::from_millis(240),
+        )
+    }
+
     /// A segmenter tuned for dictations: leaves short dictations (<5 s)
     /// whole and seals completed chunks at natural pauses so they can decode
     /// offline while the speaker keeps talking.
@@ -192,6 +231,52 @@ impl PauseSegmenter {
         }
     }
 
+    /// The exact midpoint we would seal if this gap lasts for the full
+    /// pause. Never predict a cut beyond the audio already captured.
+    pub(crate) fn predicted_cut(&self) -> Option<usize> {
+        let pause = samples(self.thresholds.pause);
+        let quiet = self.silent_frames * FRAME_SAMPLES;
+        (self.heard_speech
+            && quiet >= pause / 2
+            && quiet < pause
+            && self.position - self.piece_start + pause - quiet
+                >= samples(self.thresholds.minimum_piece))
+        .then(|| self.position - quiet + pause / 2)
+    }
+
+    /// The midpoint release will seal if no more speech arrives. Unlike
+    /// `predicted_cut`, key-up lets the cut project into the future; the
+    /// capture validates it as the tail frames actually arrive.
+    pub(crate) fn release_cut(&self) -> Option<usize> {
+        let pause = samples(self.thresholds.pause);
+        let quiet = self.silent_frames * FRAME_SAMPLES;
+        (self.heard_speech
+            && self.position - self.piece_start + pause - quiet
+                >= samples(self.thresholds.minimum_piece))
+        .then(|| self.position - quiet + pause / 2)
+    }
+
+    pub(crate) fn release_pause_complete(&self) -> bool {
+        self.silent_frames * FRAME_SAMPLES >= samples(self.thresholds.pause)
+    }
+
+    pub(crate) fn quiet_frames(&self) -> usize {
+        self.silent_frames
+    }
+
+    /// Marks a cut confirmed outside the segmenter's own pause completion,
+    /// so speech after it starts a fresh piece rather than extending the one
+    /// whose decode was just sealed.
+    pub(crate) fn confirm_cut(&mut self, cut: usize) {
+        self.piece_start = cut.min(self.position);
+        self.silent_frames = 0;
+        self.heard_speech = false;
+    }
+
+    pub(crate) fn speaking(&self) -> bool {
+        self.heard_speech && self.silent_frames == 0
+    }
+
     /// Consumes contiguous samples and returns the last cut found within them,
     /// as an absolute sample offset from the first sample ever pushed.
     pub fn push(&mut self, mut samples: &[f32]) -> Option<usize> {
@@ -210,7 +295,22 @@ impl PauseSegmenter {
 
     fn complete_frame(&mut self) -> Option<usize> {
         self.position += FRAME_SAMPLES;
-        if self.speech.is_speech(&self.frame) {
+        let level = self.speech.classify(&self.frame);
+        if let Some((filtered, dc)) = &mut self.rumble_guard {
+            // The scratch frame is cleared after this decision. Neither
+            // the capture nor the detector's original floor is modified.
+            for sample in &mut self.frame {
+                if sample.is_finite() {
+                    *dc += 0.029 * (*sample - *dc);
+                    *sample -= *dc;
+                }
+            }
+            if filtered.is_speech(&self.frame) && !level.speech && !level.quiet {
+                self.silent_frames = 0;
+                return None;
+            }
+        }
+        if level.speech {
             self.silent_frames = 0;
             self.heard_speech = true;
             return None;
@@ -293,6 +393,64 @@ pub(crate) mod tests {
 
     fn ms(samples: usize) -> usize {
         samples * 1_000 / SAMPLE_RATE
+    }
+
+    #[test]
+    fn nano_does_not_split_a_soft_syllable_under_rumble() {
+        let mut detector = PauseSegmenter::for_english_nano();
+        let mut cuts = Vec::new();
+        for frame in 0..76 {
+            let samples: Vec<_> = (0..320)
+                .map(|i| {
+                    let t = std::f32::consts::TAU * (frame * 320 + i) as f32 / 16000.0;
+                    let amplitude = match frame {
+                        10..=39 => 0.09,
+                        40..=59 => 0.009,
+                        _ => 0.0,
+                    };
+                    0.005 * (35.0 * t).sin() + amplitude * (270.0 * t).sin()
+                })
+                .collect();
+            if let Some(cut) = detector.push(&samples) {
+                cuts.push(cut);
+            }
+        }
+        assert_eq!(cuts.len(), 1);
+        assert!(cuts[0] > 60 * 320);
+    }
+
+    #[test]
+    fn nano_short_command_needs_release_and_a_complete_pause() {
+        let audio = utterance(&[(420, 100)], -75.0);
+        let mut nano = PauseSegmenter::for_english_nano();
+        assert_eq!(nano.push(&audio[..420 * 16]), None);
+        nano.expect_end();
+        assert_eq!(nano.push(&audio[420 * 16..500 * 16]), Some(460 * 16));
+        assert_eq!(nano.push(&audio[500 * 16..]), None);
+        assert_eq!(PauseSegmenter::for_english_nano().push(&audio), None);
+        let mut silence = PauseSegmenter::for_english_nano();
+        silence.expect_end();
+        assert_eq!(silence.push(&[0.0; 16000]), None);
+    }
+
+    #[test]
+    fn nano_starts_during_release_but_keeps_short_word_gaps() {
+        let audio = utterance(&[(1200, 100), (800, 160)], -75.0);
+        let mut segmenter = PauseSegmenter::for_english_nano();
+        assert_eq!(segmenter.push(&audio[..2100 * 16]), None);
+        assert_eq!(segmenter.push(&audio[2100 * 16..]), Some(2180 * 16));
+    }
+
+    #[test]
+    fn cohere_seals_a_short_phrase_during_a_thinking_pause() {
+        let audio = utterance(&[(1800, 420), (1200, 0)], -75.0);
+        let cut = PauseSegmenter::for_cohere().push(&audio).unwrap();
+        assert!((1800 * 16..2220 * 16).contains(&cut));
+        assert_eq!(PauseSegmenter::for_dictation().push(&audio), None);
+        assert_eq!(
+            PauseSegmenter::for_cohere().push(&utterance(&[(8000, 0)], -75.0)),
+            None
+        );
     }
 
     #[test]

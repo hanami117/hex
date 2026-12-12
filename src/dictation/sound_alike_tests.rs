@@ -192,6 +192,30 @@ fn split_compounds_that_sound_alike_are_joined() {
 }
 
 #[test]
+fn english_aw_names_need_name_context() {
+    let names = ["Scrawl"];
+    assert_eq!(spell(&names, "Use Scroll today."), "Use Scrawl today.");
+    assert_eq!(spell(&names, "Scroll will open."), "Scrawl will open.");
+    assert_eq!(spell(&names, "Scroll down."), "Scroll down.");
+    assert_eq!(spell(&names, "A scroll will fit."), "A scroll will fit.");
+}
+
+#[test]
+fn distinctive_product_names_need_a_unique_close_spelling() {
+    let terms = ["CloudDesk"];
+    assert_eq!(spell(&terms, "I use CloudPesk."), "I use CloudDesk.");
+    assert_eq!(spell(&terms, "I use Cloudpesk."), "I use Cloudpesk.");
+    assert_eq!(
+        spell(&["CloudDesk", "CloudTesk"], "I use CloudPesk."),
+        "I use CloudPesk."
+    );
+    assert_eq!(
+        spell(&terms, "Open src/CloudDask.rs"),
+        "Open src/CloudDask.rs"
+    );
+}
+
+#[test]
 fn ordinary_speech_with_vocabulary_words_is_left_alone() {
     let terms = [
         "Hex",

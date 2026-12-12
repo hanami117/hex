@@ -28,6 +28,7 @@ pub(crate) mod local_transcriber;
 pub(crate) mod model_benchmarks;
 pub(crate) mod model_details;
 pub(crate) mod models;
+pub(crate) mod nano_audio;
 pub(crate) mod other_model;
 pub(crate) mod pause_segmenter;
 pub(crate) mod pieces;
@@ -131,6 +132,13 @@ impl Transcriber {
     pub fn transcribe(&mut self, samples: Vec<f32>) -> Result<String> {
         self.transcribe_with_language(samples)
             .map(|heard| heard.text)
+    }
+
+    pub(crate) fn transcribe_dictation(&mut self, mut samples: Vec<f32>) -> Result<Heard> {
+        if let Self::Gguf(model) = self {
+            nano_audio::prepare(&mut samples, model.model_id());
+        }
+        self.transcribe_with_language(samples)
     }
 
     /// [`Self::transcribe`] with the language the model reported hearing;

@@ -126,6 +126,11 @@ impl Feature {
             Self::HorizonTyping => "Type into Omnissa Horizon",
             Self::VocabularySpellings => "Misheard as for every model",
             Self::SoundAlikeVocabulary => "Sound-alike vocabulary",
+            Self::CohereFast => "Fast Cohere dictation",
+            Self::Codex => "Codex",
+            Self::MutedCalls => "Muted calls",
+            Self::MediaNotes => "Media notes",
+            Self::LongDictation => "Long dictation",
             Self::ShortcutPicksMode => "Each shortcut picks a mode",
             Self::HistoryActions => "History actions",
             Self::OnlyMyLanguages => "Only my languages",
@@ -482,6 +487,19 @@ impl Feature {
             Self::VocabularySpellings => {
                 "Models that take no vocabulary, like Cohere Transcribe 2, GigaAM and Apple Speech, write your terms in place of their Misheard as spellings"
             }
+            Self::CohereFast => {
+                "Decode at shorter pauses and apply your vocabulary with Cohere 2 and Nano"
+            }
+            Self::Codex => {
+                "Use Codex GPT-6 Luna (low) for enabled AI rewrites and external meeting summaries"
+            }
+            Self::MutedCalls => {
+                "Detect supported meetings from playback even when your microphone is off"
+            }
+            Self::MediaNotes => {
+                "Offer to record playing videos and podcasts for notes without your microphone"
+            }
+            Self::LongDictation => "Record microphone-only sessions for hours in Meetings",
             Self::SoundAlikeVocabulary => {
                 "Spell names and split words from your Vocabulary your way when a transcript writes them another way that sounds the same"
             }

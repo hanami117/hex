@@ -171,6 +171,17 @@ impl PasteFocus {
         })
     }
 
+    /// A Return may only follow a verified insertion into a normal editor.
+    pub(crate) fn ordinary_editor(&self) -> bool {
+        !crate::suppression::secure_input::enabled()
+            && matches!(
+                copy_string(&self.field, c"AXRole").as_deref(),
+                Some("AXTextField" | "AXTextArea")
+            )
+            && !is_secure_text_field(&self.field)
+            && self.unchanged()
+    }
+
     /// The field's whole text, for Labs › Learn from corrections. `None` for
     /// a password (the `AXSecureTextField` role or subrole is checked before
     /// the value is read), a value that isn't a string, or a field longer
