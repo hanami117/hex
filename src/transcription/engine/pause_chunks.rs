@@ -150,15 +150,18 @@ impl PauseChunks {
         }
     }
 
-    /// Permit Nano to inspect the base tail as it arrives. Only a complete
-    /// pause can submit a chunk, and take_usable rejects any prefix past
-    /// the actual finish if the capture ended early.
-    pub(crate) fn prepare_release(&mut self) -> bool {
-        if self.selection.model
+    pub(crate) fn fast_english_nano(&self) -> bool {
+        self.selection.model
             == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano
             && self.selection.language == "en"
             && crate::labs::feature_on(crate::labs::Feature::CohereFast)
-        {
+    }
+
+    /// Permit Nano to inspect the release tail as it arrives. Only a complete
+    /// pause can submit a chunk, and take_usable rejects any prefix past
+    /// the actual finish if the capture ended early.
+    pub(crate) fn prepare_release(&mut self) -> bool {
+        if self.fast_english_nano() {
             self.segmenter.expect_end();
             return true;
         }

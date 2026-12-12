@@ -2929,6 +2929,48 @@ mod tests {
     }
 
     #[test]
+    fn nano_quiet_tail_waits_only_for_frames_touching_the_clip() {
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+        crate::labs::apply(&crate::app_settings::LabsSettings {
+            cohere_fast: true,
+            ..Default::default()
+        });
+        let (engine, _commands) = TranscriptionEngine::for_test_with_selection(
+            TranscriptionSelection {
+                model: TranscriptionModelId::CohereTranscribe2Nano,
+                language: "en".into(),
+            },
+            false,
+        );
+        let mut capture = DictationCapture::new(16_000);
+        let start = capture_time();
+        capture.start(start);
+        let sound = voice(-800.0, -320.0);
+        for i in 0..52 {
+            let through = start + Duration::from_millis((i + 1) * 20);
+            let samples: Vec<_> = (0..320)
+                .map(|n| sound((i * 320 + n) as f64 / 16.0 - 1000.0))
+                .collect();
+            capture.ingest(&samples, through);
+            if capture.become_intentional(through) {
+                capture.begin_stream(&engine);
+            }
+        }
+        let stop = start + Duration::from_secs(1);
+        let decision = capture.release_tail(stop, Duration::ZERO);
+        // Even when the timestamp is current, a partial frame still needs
+        // classification. New energy in the kept tail must also block a cut.
+        capture.ingest(&[0.0; 16], stop + Duration::from_millis(41));
+        let partial = capture.release_tail(stop + Duration::from_millis(1), Duration::ZERO);
+        capture.ingest(&[0.25; 304], stop + Duration::from_millis(60));
+        let renewed = capture.release_tail(stop + Duration::from_millis(20), Duration::ZERO);
+        crate::labs::apply(&Default::default());
+        assert_eq!(decision, ReleaseTail::Through(Duration::from_millis(40)));
+        assert!(matches!(partial, ReleaseTail::Waiting { .. }));
+        assert!(matches!(renewed, ReleaseTail::Waiting { .. }));
+    }
+
+    #[test]
     fn nano_can_seal_the_last_word_during_a_growing_tail() {
         use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
         crate::labs::apply(&crate::app_settings::LabsSettings {

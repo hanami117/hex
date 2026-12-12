@@ -311,9 +311,15 @@ impl Recording {
         if through < ended_at + tail {
             return None;
         }
-        // Include the frame containing the deadline, not just the ones
-        // before it. This covers a partial release frame and resampler lag.
-        let end = self.frame_at(ended_at + tail) + 1;
+        // Keep every frame touching the tail, including partial frames.
+        // At an exact boundary the next frame is entirely outside the clip.
+        let boundary = self.frame_at(ended_at + tail);
+        let exact = self.after(ended_at, boundary) == tail
+            && self
+                .pause_chunks
+                .as_ref()
+                .is_some_and(|chunks| chunks.fast_english_nano());
+        let end = boundary + usize::from(!exact);
         if end > self.voice.frames() || !(release..end).all(|frame| self.voice.is_quiet(frame)) {
             return None;
         }
