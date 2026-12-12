@@ -733,16 +733,38 @@ impl Recording {
     const CHUNK_SIZE: usize = 1024;
 
     fn new(started_at: CaptureInstant, source_rate: u32) -> Self {
-        Self::try_new(started_at, source_rate).expect("microphone sample rate must be resampleable")
+        // An exact 10 ms input block avoids buffering a second block
+        // when the FFT rounds a 1024-sample request up to a whole ratio.
+        let fast = cfg!(target_os = "macos")
+            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
+            && crate::labs::nano_cpu(crate::app_settings::transcription_selection().1.model);
+        #[cfg(test)]
+        let fast = (fast || std::env::var("HEX_BENCH_FAST").as_deref() == Ok("1"))
+            && std::env::var_os("HEX_BENCH_BASELINE").is_none();
+        let block = if fast && matches!(source_rate, 24_000 | 44_100 | 48_000) {
+            source_rate as usize / 100
+        } else {
+            Self::CHUNK_SIZE
+        };
+        Self::with_block(started_at, source_rate, block)
+            .expect("microphone sample rate must be resampleable")
     }
 
     fn try_new(started_at: CaptureInstant, source_rate: u32) -> Result<Self, String> {
+        Self::with_block(started_at, source_rate, Self::CHUNK_SIZE)
+    }
+
+    fn with_block(
+        started_at: CaptureInstant,
+        source_rate: u32,
+        block: usize,
+    ) -> Result<Self, String> {
         let resampler = (source_rate != PARAKEET_SAMPLE_RATE)
             .then(|| {
                 Fft::new_custom(
                     source_rate as usize,
                     PARAKEET_SAMPLE_RATE as usize,
-                    Self::CHUNK_SIZE,
+                    block,
                     1,
                     1,
                     WindowFunction::BlackmanHarris2,
@@ -766,7 +788,7 @@ impl Recording {
             skip_samples: 0,
             press_lead_ms: None,
             max_chunk_gap: Duration::ZERO,
-            input_buffer: Vec::with_capacity(Self::CHUNK_SIZE),
+            input_buffer: Vec::with_capacity(block),
             resampler,
             stream: None,
             pause_chunks: None,
@@ -805,13 +827,12 @@ impl Recording {
         self.source_samples += accepted;
         if let Some(resampler) = &mut self.resampler {
             let max_buf = MAX_RECORDING_SAMPLES + resampler.output_delay();
+            let block = resampler.input_frames_next();
             while !samples.is_empty() {
-                let take = samples
-                    .len()
-                    .min(Self::CHUNK_SIZE - self.input_buffer.len());
+                let take = samples.len().min(block - self.input_buffer.len());
                 self.input_buffer.extend_from_slice(&samples[..take]);
                 samples = &samples[take..];
-                if self.input_buffer.len() == Self::CHUNK_SIZE {
+                if self.input_buffer.len() == block {
                     let out = resample_chunk(resampler, &self.input_buffer, false);
                     let room = max_buf.saturating_sub(self.samples.len());
                     self.samples.extend_from_slice(&out[..out.len().min(room)]);
@@ -1310,7 +1331,11 @@ impl DictationCapture {
     /// first run's practice, or Stop phrase), and only for display or Stop
     /// phrase's matching. The finished clip's transcript replaces it.
     pub fn take_partial(&mut self) -> Option<Partial> {
-        self.recording.as_mut()?.stream.as_mut()?.take_partial()
+        let recording = self.recording.as_mut()?;
+        match &mut recording.stream {
+            Some(stream) => stream.take_partial(),
+            None => recording.pause_chunks.as_mut()?.take_preview(),
+        }
     }
 
     /// Shows the live text on the HUDs when it changed and Labs › Live text
@@ -1366,9 +1391,23 @@ impl DictationCapture {
         }
         recording.stream = None;
         recording.stream = engine.begin_ignoring_head(recording.head_ignored());
+        let show = crate::labs::live_text() || crate::dictation::live_text::board_demanded();
+        recording.show_live_text = recording.stream.is_some() && show;
+        if recording.stream.is_none() {
+            recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
+            if cfg!(target_os = "macos")
+                && show
+                && let Some(chunks) = &mut recording.pause_chunks
+                && chunks.fast_english_nano()
+            {
+                chunks.enable_preview();
+                recording.show_live_text = true;
+            }
+        }
         // The capture retries the stream on each audio chunk; say once, and
         // only when it would have shown live words, why there is none.
         if recording.stream.is_none()
+            && !recording.show_live_text
             && !recording.stream_refusal_logged
             && (crate::labs::live_text() || crate::dictation::live_text::demanded())
         {
@@ -1380,11 +1419,6 @@ impl DictationCapture {
                 "no live stream has opened yet; provisional words show only if one opens later"
             );
         }
-        if recording.stream.is_none() {
-            recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
-        }
-        recording.show_live_text = recording.stream.is_some()
-            && (crate::labs::live_text() || crate::dictation::live_text::board_demanded());
         recording.feed_stream();
     }
 

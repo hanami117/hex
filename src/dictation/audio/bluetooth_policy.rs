@@ -249,11 +249,19 @@ impl super::Owner {
         let announced = matches!(self.slot, super::CaptureSlot::Recording { .. })
             && !tail.is_zero()
             && self.capture.would_transcribe(at);
-        if !bluetooth && announced {
+        // The stop sound and restored playback can otherwise be heard
+        // as a new word and invalidate a completed Nano phrase.
+        let quiet_drain = self
+            .capture
+            .recording
+            .as_ref()
+            .and_then(|recording| recording.pause_chunks.as_ref())
+            .is_some_and(|chunks| chunks.speculating());
+        if !bluetooth && announced && !quiet_drain {
             self.capture
                 .end_recording_environment_then(feedback::deferred_stop());
         }
-        let tone = if bluetooth {
+        let tone = if bluetooth || quiet_drain {
             Duration::ZERO
         } else {
             feedback::stop_tone_length()
@@ -263,6 +271,10 @@ impl super::Owner {
         } else {
             (tail, None)
         };
+        if !bluetooth && announced && quiet_drain {
+            self.capture
+                .end_recording_environment_then(feedback::deferred_stop());
+        }
         self.capture.apply_suppression_report();
         let environment = bluetooth
             .then(|| self.capture.take_recording_environment())

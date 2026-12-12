@@ -231,6 +231,23 @@ impl PauseSegmenter {
         }
     }
 
+    /// The exact midpoint we would seal if this gap lasts for the full
+    /// pause. Never predict a cut beyond the audio already captured.
+    pub(crate) fn predicted_cut(&self) -> Option<usize> {
+        let pause = samples(self.thresholds.pause);
+        let quiet = self.silent_frames * FRAME_SAMPLES;
+        (self.heard_speech
+            && quiet >= pause / 2
+            && quiet < pause
+            && self.position - self.piece_start + pause - quiet
+                >= samples(self.thresholds.minimum_piece))
+        .then(|| self.position - quiet + pause / 2)
+    }
+
+    pub(crate) fn speaking(&self) -> bool {
+        self.heard_speech && self.silent_frames == 0
+    }
+
     /// Consumes contiguous samples and returns the last cut found within them,
     /// as an absolute sample offset from the first sample ever pushed.
     pub fn push(&mut self, mut samples: &[f32]) -> Option<usize> {

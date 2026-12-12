@@ -17,7 +17,7 @@ use crate::dictation::{MAX_RELEASE_TAIL, POST_RELEASE_TAIL};
 use crate::transcription::pause_segmenter::FrameLevel;
 use std::collections::VecDeque;
 
-/// A release always receives fresh audio before an early finish.
+/// Minimum fresh audio unless the decoder has already caught up after a full pause.
 pub(super) const MIN_RELEASE_TAIL: Duration = Duration::from_millis(40);
 const QUIET_BEFORE_RELEASE: usize = 3; // 60 ms, longer than a syllable gap.
 /// Below this, a release has too few frames to tell a finished phrase from a
@@ -299,22 +299,40 @@ impl Recording {
             .take(10) // At most the 200 ms base tail.
             .take_while(|&frame| self.voice.is_quiet(frame))
             .count();
-        if quiet < QUIET_BEFORE_RELEASE {
+        let nano = self.pause_chunks.as_ref().is_some_and(|c| c.speculating());
+        if !nano && quiet < QUIET_BEFORE_RELEASE {
             return None;
         }
         let silence = Duration::from_secs_f64(
             (quiet * VoiceTrack::FRAME) as f64 / f64::from(PARAKEET_SAMPLE_RATE),
         );
-        let tail = POST_RELEASE_TAIL
-            .saturating_sub(silence)
-            .max(MIN_RELEASE_TAIL);
+        // On Mac, Nano can already be decoding the final word. Wait for
+        // six confirmed quiet frames in total, including at least two fresh
+        // frames. Any speech after release still takes the full tail path.
+        let required = if nano {
+            Duration::from_millis(120)
+        } else {
+            POST_RELEASE_TAIL
+        };
+        // After a full base tail of verified silence and a completed
+        // phrase there is nothing left to wait for. Still verify every
+        // frame through key-up, including any partially covered frame.
+        let tail = if nano
+            && silence >= POST_RELEASE_TAIL
+            && self.pause_chunks.as_ref().is_some_and(|c| c.caught_up())
+        {
+            Duration::ZERO
+        } else {
+            required.saturating_sub(silence).max(MIN_RELEASE_TAIL)
+        };
         if through < ended_at + tail {
             return None;
         }
         // Keep every frame touching the tail, including partial frames.
         // At an exact boundary the next frame is entirely outside the clip.
         let boundary = self.frame_at(ended_at + tail);
-        let exact = self.after(ended_at, boundary) == tail
+        let exact = self.pre_press + ended_at.duration_since(self.started_at) + tail
+            == Duration::from_millis(boundary as u64 * 20)
             && self
                 .pause_chunks
                 .as_ref()

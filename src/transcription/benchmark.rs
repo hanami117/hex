@@ -549,6 +549,10 @@ mod tests {
     /// Time from simulated key-up, including the microphone tail but excluding
     /// device latency, optional AI rewrites and paste. Set HEX_BENCH_FAST=1
     /// for Fast Cohere and HEX_BENCH_GAP_MS=0 to release on the last word.
+    /// A negative gap replays the last speech frames after key-up.
+    /// HEX_BENCH_BASELINE=1 replays the original fast path.
+    /// HEX_BENCH_48K=1 feeds interpolated speech through the Mac resampler.
+    /// HEX_BENCH_REALTIME=1 paces the entire clip and measures live previews.
     #[test]
     #[ignore = "requires HEX_COHERE_MODEL pointing to the Nano GGUF"]
     fn english_nano_release() {
@@ -577,12 +581,15 @@ mod tests {
         };
         let path = PathBuf::from(std::env::var_os("HEX_COHERE_MODEL").unwrap());
         let fast = std::env::var("HEX_BENCH_FAST").as_deref() == Ok("1");
+        let mac_rate = std::env::var("HEX_BENCH_48K").as_deref() == Ok("1");
+        let realtime = std::env::var("HEX_BENCH_REALTIME").as_deref() == Ok("1");
         let gap_ms = std::env::var("HEX_BENCH_GAP_MS")
-            .map(|value| value.parse::<usize>().unwrap())
+            .map(|value| value.parse::<i32>().unwrap())
             .unwrap_or(200);
-        assert!(gap_ms <= 1000 && gap_ms.is_multiple_of(20));
+        assert!((-200..=1000).contains(&gap_ms) && gap_ms % 20 == 0);
         crate::labs::apply(&crate::app_settings::LabsSettings {
             cohere_fast: fast,
+            live_text: realtime,
             ..Default::default()
         });
         vocabulary::apply(&entries, VocabularyBoost::Normal);
@@ -595,29 +602,54 @@ mod tests {
         let mut times = Vec::new();
         let mut quality = Quality::default();
         let mut sealed = 0;
+        let mut preview_leads = Vec::new();
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut transcripts = DefaultHasher::new();
         for definition in manifest.clips {
             let clip = load_clip(root, definition).unwrap();
             let mut samples = clip.samples.clone();
             let end = samples.iter().rposition(|s| s.abs() >= 0.0001).unwrap() + 1;
-            samples.resize(end.div_ceil(320) * 320 + gap_ms * 16, 0.0);
-            let mut capture = DictationCapture::new(16_000);
+            let release_sample = (end.div_ceil(320) as i32 + gap_ms / 20) as usize * 320;
+            samples.resize(release_sample + 16_000, 0.0);
+            let factor = if mac_rate { 3 } else { 1 };
+            if mac_rate {
+                samples.push(0.0);
+                samples = samples
+                    .windows(2)
+                    .flat_map(|p| [p[0], (2.0 * p[0] + p[1]) / 3.0, (p[0] + 2.0 * p[1]) / 3.0])
+                    .collect();
+            }
+            let (samples, remaining) = samples.split_at(release_sample * factor);
+            let block = 320 * factor;
+            let mut remaining = remaining.chunks_exact(block);
+            let mut capture = DictationCapture::new(16_000 * factor as u32);
             let mut through = CaptureInstant::ZERO;
             capture.start(through);
             let frame = Duration::from_millis(20);
-            let frames = samples.len() / 320;
+            let frames = samples.len() / block;
+            let mut first_preview = None;
+            let skip = if realtime {
+                0
+            } else {
+                frames.saturating_sub(20)
+            };
             let replay = Instant::now();
-            for (index, audio) in samples.chunks_exact(320).enumerate() {
-                // Only pace the last 400 ms. Earlier work still has to finish
-                // on the same single engine thread before the answer returns.
-                let due = frame * (index + 1).saturating_sub(frames.saturating_sub(20)) as u32;
+            for (index, audio) in samples.chunks_exact(block).enumerate() {
+                let due = frame * (index + 1).saturating_sub(skip) as u32;
                 std::thread::sleep(due.saturating_sub(replay.elapsed()));
                 through = through + frame;
                 capture.ingest(audio, through);
                 if capture.become_intentional(through) {
                     capture.begin_stream(&engine);
                 }
+                if realtime && capture.report_live_text().is_some() {
+                    first_preview.get_or_insert_with(Instant::now);
+                }
             }
             let release = Instant::now();
+            if let Some(first) = first_preview {
+                preview_leads.push(elapsed_ms(first));
+            }
             let released_at = through;
             capture.limit_stream_to(released_at, POST_RELEASE_TAIL);
             let tail = loop {
@@ -630,7 +662,7 @@ mod tests {
                 let due = through.duration_since(released_at);
                 assert!(due <= Duration::from_secs(1));
                 std::thread::sleep(due.saturating_sub(release.elapsed()));
-                capture.ingest(&[0.0; 320], through);
+                capture.ingest(remaining.next().unwrap(), through);
             };
             let Finish::Transcribe(mut captured) = capture.finish_with_tail(released_at, tail)
             else {
@@ -652,14 +684,29 @@ mod tests {
                 .wait()
                 .unwrap();
             times.push(elapsed_ms(release));
+            result.text.hash(&mut transcripts);
             quality.record(&clip, &result.text, &manifest.vocabulary);
         }
         eprintln!(
-            "English Nano fast={fast} gap_ms={gap_ms} sealed={sealed} median_ms={} p95_ms={} quality={}",
+            "English Nano hash={:x} fast={fast} gap_ms={gap_ms} sealed={sealed} median_ms={} p95_ms={} quality={}",
+            transcripts.finish(),
             percentile(&times, 0.50),
             percentile(&times, 0.95),
             quality.report()
         );
+        if realtime {
+            eprintln!("previews={}/{}", preview_leads.len(), times.len());
+            if !preview_leads.is_empty() {
+                eprintln!("median preview lead_ms={}", percentile(&preview_leads, 0.5));
+            }
+            if cfg!(target_os = "macos")
+                && fast
+                && gap_ms >= 400
+                && std::env::var_os("HEX_BENCH_BASELINE").is_none()
+            {
+                assert!(!preview_leads.is_empty());
+            }
+        }
         assert_eq!(times.len(), quality.clips);
     }
 

@@ -16,9 +16,9 @@
 //! terms; a read that landed after a chunk sealed decodes the whole clip.
 
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use transcribe_cpp::CancelToken;
@@ -61,6 +61,11 @@ pub struct PauseChunks {
     requests: Arc<AtomicU64>,
     commands: Sender<Command>,
     segmenter: PauseSegmenter,
+    partials: Option<super::Partials>,
+    seen: u64,
+    preview: Option<Arc<Attempt>>,
+    speculate: bool,
+    preview_end: usize,
     scanned: usize,
     sealed_end: usize,
     submitted: usize,
@@ -76,6 +81,12 @@ impl PauseChunks {
     ) -> Self {
         use crate::transcription::models::TranscriptionModelId;
         let fast = crate::labs::feature_on(crate::labs::Feature::CohereFast);
+        let speculate = cfg!(target_os = "macos")
+            && fast
+            && selection.model == TranscriptionModelId::CohereTranscribe2Nano
+            && selection.language == "en";
+        #[cfg(test)]
+        let speculate = speculate && std::env::var_os("HEX_BENCH_BASELINE").is_none();
         let segmenter = match selection.model {
             TranscriptionModelId::CohereTranscribe2Nano if fast && selection.language == "en" => {
                 PauseSegmenter::for_english_nano()
@@ -99,11 +110,32 @@ impl PauseChunks {
             requests,
             commands,
             segmenter,
+            partials: None,
+            seen: 0,
+            preview: None,
+            speculate,
+            preview_end: 0,
             scanned: 0,
             sealed_end: 0,
             submitted: 0,
             finished: false,
         }
+    }
+
+    pub(crate) fn speculating(&self) -> bool {
+        self.speculate
+    }
+
+    pub(crate) fn caught_up(&self) -> bool {
+        self.submitted != 0 && self.in_flight.load(Ordering::Acquire) == 0
+    }
+
+    pub(crate) fn enable_preview(&mut self) {
+        self.partials = Some(super::Partials::default());
+    }
+
+    pub(crate) fn take_preview(&mut self) -> Option<super::Partial> {
+        self.partials.as_ref()?.newer_than(&mut self.seen)
     }
 
     /// Scans newly available 16 kHz audio in final-clip coordinates and
@@ -127,10 +159,20 @@ impl PauseChunks {
             }
             let samples = recorded[self.sealed_end..cut].to_vec();
             let screen_terms = (self.screen_terms)();
+            let attempt = self.preview.take().filter(|attempt| {
+                let matches = attempt.end == cut && attempt.terms == screen_terms;
+                if !matches {
+                    attempt.cancel.cancel();
+                }
+                matches
+            });
             self.in_flight.fetch_add(1, Ordering::AcqRel);
             self.requests.fetch_add(1, Ordering::AcqRel);
             let command = Command::PreEncodeChunk(PreEncodeChunk {
                 session: self.id,
+                partials: self.partials.clone(),
+                preview: false,
+                attempt,
                 selection: self.selection.clone(),
                 cancel: self.cancel.clone(),
                 in_flight: self.in_flight.clone(),
@@ -148,6 +190,66 @@ impl PauseChunks {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        self.preview_speech(recorded);
+    }
+
+    fn cancel_preview(&mut self) {
+        if let Some(attempt) = self.preview.take() {
+            attempt.cancel.cancel();
+        }
+    }
+
+    fn preview_speech(&mut self, recorded: &[f32]) {
+        if !self.speculate {
+            return;
+        }
+        // Start at half a pause. A real cut can claim this attempt only
+        // for exactly the same audio and vocabulary. During speech the
+        // HUD may also request a provisional reading twice a second.
+        let end = if let Some(cut) = self.segmenter.predicted_cut() {
+            if self.preview.as_ref().is_some_and(|a| a.end == cut) {
+                return;
+            }
+            self.cancel_preview();
+            cut
+        } else if self.partials.is_some()
+            && self.segmenter.speaking()
+            && recorded.len() >= self.preview_end.max(self.sealed_end) + 8_000
+        {
+            recorded.len()
+        } else {
+            return;
+        };
+        if end <= self.sealed_end
+            || end - self.sealed_end > 8 * 16_000
+            || self.in_flight.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        self.preview_end = end;
+        let attempt = Arc::new(Attempt {
+            end,
+            terms: (self.screen_terms)(),
+            cancel: CancelToken::new(),
+            result: OnceLock::new(),
+        });
+        self.preview = Some(attempt.clone());
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.requests.fetch_add(1, Ordering::AcqRel);
+        let command = Command::PreEncodeChunk(PreEncodeChunk {
+            session: self.id,
+            partials: self.partials.clone(),
+            preview: true,
+            selection: self.selection.clone(),
+            cancel: attempt.cancel.clone(),
+            in_flight: self.in_flight.clone(),
+            samples: recorded[self.sealed_end..end].to_vec(),
+            screen_terms: attempt.terms.clone(),
+            attempt: Some(attempt),
+        });
+        if self.commands.send(command).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn fast_english_nano(&self) -> bool {
@@ -162,6 +264,8 @@ impl PauseChunks {
     /// the actual finish if the capture ended early.
     pub(crate) fn prepare_release(&mut self) -> bool {
         if self.fast_english_nano() {
+            self.partials = None;
+            self.cancel_preview();
             self.segmenter.expect_end();
             return true;
         }
@@ -236,6 +340,7 @@ impl PauseChunks {
 
 impl Drop for PauseChunks {
     fn drop(&mut self) {
+        self.cancel_preview();
         if !self.finished {
             self.cancel.cancel();
             if self.submitted > 0 {
@@ -247,8 +352,20 @@ impl Drop for PauseChunks {
     }
 }
 
-/// One sealed pause-separated chunk queued for offline decoding on the engine.
+// The same engine thread runs the attempt before the confirmed cut.
+// A missing result simply falls back to the ordinary decode.
+struct Attempt {
+    end: usize,
+    terms: Vec<String>,
+    cancel: CancelToken,
+    result: OnceLock<Heard>,
+}
+
+/// One pause-separated chunk queued for offline decoding on the engine.
 pub(crate) struct PreEncodeChunk {
+    preview: bool,
+    attempt: Option<Arc<Attempt>>,
+    partials: Option<super::Partials>,
     pub(super) session: u64,
     pub(super) selection: TranscriptionSelection,
     pub(super) cancel: CancelToken,
@@ -319,6 +436,31 @@ pub(super) fn handle_chunk(
     if chunk.cancel.is_cancelled() {
         return;
     }
+    // A preview never changes the cached prefix or its coverage, even
+    // when interrupted by the real cut or by key-up.
+    if chunk.preview {
+        let samples = trim_leading_silence(trim_trailing_silence(chunk.samples));
+        if let Ok(heard) = run_chunk(&chunk.selection, samples, &chunk.cancel)
+            && !chunk.cancel.is_cancelled()
+            && !heard.text.trim().is_empty()
+        {
+            if let Some(partials) = chunk.partials {
+                let prefix = cache
+                    .as_ref()
+                    .filter(|c| c.matches(chunk.session) && !c.failed)
+                    .map(|c| c.texts.clone())
+                    .unwrap_or_default();
+                partials.publish(super::Partial {
+                    stable: String::new(),
+                    tentative: join_transcripts(prefix, &heard.text, &chunk.screen_terms),
+                });
+            }
+            if let Some(attempt) = chunk.attempt {
+                let _ = attempt.result.set(heard);
+            }
+        }
+        return;
+    }
     let entry = match cache {
         Some(existing) if existing.session == chunk.session => existing,
         slot => slot.insert(ChunkCache {
@@ -340,14 +482,28 @@ pub(super) fn handle_chunk(
         entry.covered_samples += chunk_len;
         return;
     }
-    let samples = trim_leading_silence(trim_trailing_silence(chunk.samples));
     let started = Instant::now();
-    match run_chunk(&chunk.selection, samples, &chunk.cancel) {
+    let cached = chunk.attempt.as_ref().and_then(|a| a.result.get());
+    let result = match cached {
+        Some(heard) => Ok(heard.clone()),
+        None => {
+            let samples = trim_leading_silence(trim_trailing_silence(chunk.samples));
+            run_chunk(&chunk.selection, samples, &chunk.cancel)
+        }
+    };
+    match result {
         Ok(heard) if !chunk.cancel.is_cancelled() => {
             let text = drop_silence_phrase(unheard, heard.text);
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 entry.texts.push(trimmed.to_string());
+                if let Some(partials) = chunk.partials {
+                    // A seam repair or updated screen terms can still change the result.
+                    partials.publish(super::Partial {
+                        stable: String::new(),
+                        tentative: join_transcripts(entry.texts.clone(), "", &chunk.screen_terms),
+                    });
+                }
                 entry.languages.push(heard.language);
                 let start = entry.covered_samples;
                 entry.spans.push(start..start + chunk_len);
@@ -524,11 +680,11 @@ pub(super) fn transcribe_dictation_chunk(
 }
 
 impl Worker {
-    pub(super) fn pre_encode_chunk(&mut self, mut chunk: PreEncodeChunk) {
+    pub(super) fn pre_encode_chunk(&mut self, chunk: PreEncodeChunk) {
         let running = &self.running;
         let slot = &mut self.slot;
         let held_state = &self.held;
-        let screen_terms = std::mem::take(&mut chunk.screen_terms);
+        let screen_terms = chunk.screen_terms.clone();
         // The chunk hears the capture's screen terms as its tail will, so
         // the joined transcript reads as one whole-clip run would.
         crate::dictation::vocabulary::for_capture(&screen_terms, || {
