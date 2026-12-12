@@ -245,10 +245,13 @@ impl OfflineGgufSession {
             && model.arch() == "cohere_v2"
             && crate::labs::feature_on(crate::labs::Feature::CohereFast)
         {
-            // Four performance cores on a base M1. Avoid spinning up another
-            // team on the efficiency cores for every token.
+            // Nano's decoder scales well beyond the four performance cores of
+            // a base M1, but saturating every efficiency core costs more than
+            // it wins. Use about two thirds of the machine, bounded to the
+            // 4-8 thread range measured on Apple Silicon.
             transcribe_cpp::SessionOptions {
-                n_threads: 4,
+                n_threads: std::thread::available_parallelism()
+                    .map_or(4, |cpus| (cpus.get() * 2 / 3).clamp(4, 8) as i32),
                 ..Default::default()
             }
         } else if cfg!(target_os = "linux")
@@ -700,7 +703,9 @@ impl OfflineGgufSession {
         {
             self.last_run = Some(Instant::now());
         }
-        if cohere && result.is_ok() && samples.len() <= 8 * 16_000 {
+        let reusable =
+            result.is_ok() || matches!(&result, Err(transcribe_cpp::Error::Aborted { .. }));
+        if cohere && reusable && samples.len() <= 8 * 16_000 {
             session.clear_cancel_token();
             self.session = Some(session);
             return result;

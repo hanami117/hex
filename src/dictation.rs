@@ -1489,10 +1489,12 @@ impl DictationCapture {
         // Nano can inspect the tail while the owner is still draining it,
         // including a word that continues past the base tail. This grants
         // no extra capture time. take_usable rejects cuts beyond the clip.
+        let delay = recording.resampler.as_ref().map_or(0, Fft::output_delay);
+        let recorded = &recording.samples[delay.min(recording.samples.len())..];
         let lookahead = if recording
             .pause_chunks
             .as_deref_mut()
-            .is_some_and(PauseChunks::prepare_release)
+            .is_some_and(|chunks| chunks.prepare_release(recorded))
         {
             if tail == POST_RELEASE_TAIL {
                 MAX_RELEASE_TAIL
@@ -2992,14 +2994,15 @@ mod tests {
         }
         let stop = start + Duration::from_secs(1);
         let decision = capture.release_tail(stop, Duration::ZERO);
-        // Even when the timestamp is current, a partial frame still needs
-        // classification. New energy in the kept tail must also block a cut.
+        // Even with enough quiet to finish at key-up, the frame containing
+        // key-up must be fully classified. New energy in that frame still
+        // blocks the cut.
         capture.ingest(&[0.0; 16], stop + Duration::from_millis(41));
-        let partial = capture.release_tail(stop + Duration::from_millis(1), Duration::ZERO);
+        let partial = capture.release_tail(stop + Duration::from_millis(41), Duration::ZERO);
         capture.ingest(&[0.25; 304], stop + Duration::from_millis(60));
-        let renewed = capture.release_tail(stop + Duration::from_millis(20), Duration::ZERO);
+        let renewed = capture.release_tail(stop + Duration::from_millis(41), Duration::ZERO);
         crate::labs::apply(&Default::default());
-        assert_eq!(decision, ReleaseTail::Through(Duration::from_millis(40)));
+        assert_eq!(decision, ReleaseTail::Through(Duration::ZERO));
         assert!(matches!(partial, ReleaseTail::Waiting { .. }));
         assert!(matches!(renewed, ReleaseTail::Waiting { .. }));
     }
@@ -3047,11 +3050,7 @@ mod tests {
                 .as_ref()
                 .unwrap();
             if chunks.submitted_chunks() != 0 && sealed.is_none() {
-                assert!(through >= stop + Duration::from_millis(420));
-                assert!(matches!(
-                    capture.release_tail(stop, Duration::ZERO),
-                    ReleaseTail::Waiting { growing: true }
-                ));
+                assert!(through >= stop + Duration::from_millis(400));
                 sealed = Some(chunks.sealed_end());
             }
             if let ReleaseTail::Through(tail) = capture.release_tail(stop, Duration::ZERO) {

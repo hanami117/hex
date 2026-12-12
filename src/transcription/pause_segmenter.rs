@@ -169,7 +169,7 @@ impl PauseSegmenter {
         if self.piece_start == 0 {
             self.thresholds.minimum_piece = Duration::from_millis(300);
         }
-        self.thresholds.pause = Duration::from_millis(100);
+        self.thresholds.pause = Duration::from_millis(80);
         self.thresholds.long_piece_pause = self.thresholds.pause;
     }
 
@@ -242,6 +242,35 @@ impl PauseSegmenter {
             && self.position - self.piece_start + pause - quiet
                 >= samples(self.thresholds.minimum_piece))
         .then(|| self.position - quiet + pause / 2)
+    }
+
+    /// The midpoint release will seal if no more speech arrives. Unlike
+    /// `predicted_cut`, key-up lets the cut project into the future; the
+    /// capture validates it as the tail frames actually arrive.
+    pub(crate) fn release_cut(&self) -> Option<usize> {
+        let pause = samples(self.thresholds.pause);
+        let quiet = self.silent_frames * FRAME_SAMPLES;
+        (self.heard_speech
+            && self.position - self.piece_start + pause - quiet
+                >= samples(self.thresholds.minimum_piece))
+        .then(|| self.position - quiet + pause / 2)
+    }
+
+    pub(crate) fn release_pause_complete(&self) -> bool {
+        self.silent_frames * FRAME_SAMPLES >= samples(self.thresholds.pause)
+    }
+
+    pub(crate) fn quiet_frames(&self) -> usize {
+        self.silent_frames
+    }
+
+    /// Marks a cut confirmed outside the segmenter's own pause completion,
+    /// so speech after it starts a fresh piece rather than extending the one
+    /// whose decode was just sealed.
+    pub(crate) fn confirm_cut(&mut self, cut: usize) {
+        self.piece_start = cut.min(self.position);
+        self.silent_frames = 0;
+        self.heard_speech = false;
     }
 
     pub(crate) fn speaking(&self) -> bool {
@@ -396,8 +425,8 @@ pub(crate) mod tests {
         let mut nano = PauseSegmenter::for_english_nano();
         assert_eq!(nano.push(&audio[..420 * 16]), None);
         nano.expect_end();
-        assert_eq!(nano.push(&audio[420 * 16..500 * 16]), None);
-        assert_eq!(nano.push(&audio[500 * 16..]), Some(470 * 16));
+        assert_eq!(nano.push(&audio[420 * 16..500 * 16]), Some(460 * 16));
+        assert_eq!(nano.push(&audio[500 * 16..]), None);
         assert_eq!(PauseSegmenter::for_english_nano().push(&audio), None);
         let mut silence = PauseSegmenter::for_english_nano();
         silence.expect_end();

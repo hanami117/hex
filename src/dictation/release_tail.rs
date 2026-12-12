@@ -231,6 +231,9 @@ impl DictationCapture {
         if let Some(tail) = recording.quiet_release_tail(ended_at, through) {
             return ReleaseTail::Through(tail);
         }
+        if let Some(tail) = recording.speech_end_release_tail(ended_at, through) {
+            return ReleaseTail::Through(tail);
+        }
         if through < ended_at + POST_RELEASE_TAIL {
             return ReleaseTail::Waiting { growing: false };
         }
@@ -306,21 +309,20 @@ impl Recording {
         let silence = Duration::from_secs_f64(
             (quiet * VoiceTrack::FRAME) as f64 / f64::from(PARAKEET_SAMPLE_RATE),
         );
-        // On Mac, Nano can already be decoding the final word. Wait for
-        // six confirmed quiet frames in total, including at least two fresh
-        // frames. Any speech after release still takes the full tail path.
+        // On Mac, Nano can already be decoding the final word. Four
+        // confirmed quiet frames are enough once key-up confirms the end;
+        // without them, fresh audio still has to complete the pause. Any
+        // speech after release takes the full tail path.
         let required = if nano {
-            Duration::from_millis(120)
+            Duration::from_millis(80)
         } else {
             POST_RELEASE_TAIL
         };
-        // After a full base tail of verified silence and a completed
-        // phrase there is nothing left to wait for. Still verify every
-        // frame through key-up, including any partially covered frame.
-        let tail = if nano
-            && silence >= POST_RELEASE_TAIL
-            && self.pause_chunks.as_ref().is_some_and(|c| c.caught_up())
-        {
+        // After a complete verified pause there is nothing left to wait
+        // for: key-up is the end signal, and the speculative decoder is
+        // already running. Still verify every frame through key-up,
+        // including any partially covered frame.
+        let tail = if nano && silence >= required {
             Duration::ZERO
         } else {
             required.saturating_sub(silence).max(MIN_RELEASE_TAIL)
@@ -342,6 +344,38 @@ impl Recording {
             return None;
         }
         Some(tail)
+    }
+
+    /// Nano's key-up is already an explicit end signal, so speech continuing
+    /// into the tail only needs enough quiet to prove it ended. Four strict
+    /// quiet frames (80 ms) match the release chunker's pause; anything
+    /// louder or ambiguous keeps the ordinary tail path.
+    fn speech_end_release_tail(
+        &self,
+        ended_at: CaptureInstant,
+        through: CaptureInstant,
+    ) -> Option<Duration> {
+        if !self.pause_chunks.as_ref().is_some_and(|c| c.speculating())
+            || !self.voice.heard_speech
+            || self.max_chunk_gap > CHUNK_GAP_TOLERANCE
+        {
+            return None;
+        }
+        let release = self.frame_at(ended_at);
+        let heard = self.voice.frames();
+        let mut quiet = 0;
+        for frame in release..heard {
+            if self.voice.is_quiet(frame) {
+                quiet += 1;
+            } else {
+                quiet = 0;
+            }
+            if quiet == 4 {
+                let tail = self.after(ended_at, frame + 1).max(MIN_RELEASE_TAIL);
+                return (through >= ended_at + tail).then_some(tail);
+            }
+        }
+        None
     }
 }
 
