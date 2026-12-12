@@ -129,10 +129,15 @@ impl PendingSend {
         let pending = self.0.take()?;
         let resolution = if pending.gate.escaped() {
             Resolution::Escaped
-        } else if pending.target_pid.is_none() || front_pid != pending.target_pid {
+        } else if pending.target_pid.is_none()
+            || front_pid != pending.target_pid
+            || !pending.gate.landed(&pending.inserted, pending.generation)
+        {
             // An app that could not be read when the text landed is never
             // assumed to still be there.
             Resolution::Moved
+        } else if pending.gate.escaped() {
+            Resolution::Escaped
         } else {
             match paste("", PasteMode::Return) {
                 Ok(_) => Resolution::Sent,
@@ -176,7 +181,9 @@ fn finish(pending: PendingReturn, resolution: Resolution, history: Option<&Histo
             tracing::info!("YOLO mode pasted without Return: Escape after the release");
         }
         Resolution::Moved => {
-            tracing::warn!("YOLO mode pasted without Return: another app came to the front");
+            tracing::warn!(
+                "YOLO mode skipped Return: destination or insertion could not be verified"
+            );
         }
         Resolution::Failed => {}
         Resolution::Cancelled => {

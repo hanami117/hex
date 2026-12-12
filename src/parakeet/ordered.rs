@@ -187,6 +187,7 @@ mod tests {
             skipped: BTreeSet::new(),
             return_to: None,
             started_by_shortcut: false,
+            send_gate: None,
         }));
         let (output_tx, output_rx) = mpsc::sync_channel(4);
         let (event_tx, event_rx) = mpsc::channel();
@@ -265,6 +266,7 @@ mod tests {
             skipped: BTreeSet::new(),
             return_to: None,
             started_by_shortcut: false,
+            send_gate: None,
         }));
         let (output_tx, output_rx) = mpsc::sync_channel(1);
         let (event_tx, _event_rx) = mpsc::channel();

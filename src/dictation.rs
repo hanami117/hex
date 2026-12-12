@@ -1452,14 +1452,19 @@ impl DictationCapture {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        // Unlike a live stream, pause chunks can inspect the closing audio
-        // speculatively. A cut past the kept clip falls back to the full clip.
+        // Nano can inspect the tail while the owner is still draining it,
+        // including a word that continues past the base tail. This grants
+        // no extra capture time. take_usable rejects cuts beyond the clip.
         let lookahead = if recording
             .pause_chunks
             .as_deref_mut()
             .is_some_and(PauseChunks::prepare_release)
         {
-            tail.min(POST_RELEASE_TAIL)
+            if tail == POST_RELEASE_TAIL {
+                MAX_RELEASE_TAIL
+            } else {
+                tail.min(MAX_RELEASE_TAIL)
+            }
         } else {
             tail.min(release_tail::MIN_RELEASE_TAIL)
         };
@@ -2921,6 +2926,70 @@ mod tests {
             capture.cancel();
             let _ = commands.try_iter().count();
         }
+    }
+
+    #[test]
+    fn nano_can_seal_the_last_word_during_a_growing_tail() {
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+        crate::labs::apply(&crate::app_settings::LabsSettings {
+            cohere_fast: true,
+            ..Default::default()
+        });
+        let (engine, _commands) = TranscriptionEngine::for_test_with_selection(
+            TranscriptionSelection {
+                model: TranscriptionModelId::CohereTranscribe2Nano,
+                language: "en".into(),
+            },
+            false,
+        );
+        let mut capture = DictationCapture::new(16_000);
+        let start = capture_time();
+        let stop = start + Duration::from_secs(1);
+        capture.start(start);
+        let sound = voice(-800.0, 320.0);
+        let mut sealed = None;
+        for i in 0..80 {
+            let through = start + Duration::from_millis((i + 1) * 20);
+            let samples: Vec<_> = (0..320)
+                .map(|n| sound((i * 320 + n) as f64 / 16.0 - 1000.0))
+                .collect();
+            capture.ingest(&samples, through);
+            if capture.become_intentional(through) {
+                capture.begin_stream(&engine);
+            }
+            if through == stop {
+                capture.limit_stream_to(stop, POST_RELEASE_TAIL);
+            }
+            if through < stop {
+                continue;
+            }
+            let chunks = capture
+                .recording
+                .as_ref()
+                .unwrap()
+                .pause_chunks
+                .as_ref()
+                .unwrap();
+            if chunks.submitted_chunks() != 0 && sealed.is_none() {
+                assert!(through >= stop + Duration::from_millis(420));
+                assert!(matches!(
+                    capture.release_tail(stop, Duration::ZERO),
+                    ReleaseTail::Waiting { growing: true }
+                ));
+                sealed = Some(chunks.sealed_end());
+            }
+            if let ReleaseTail::Through(tail) = capture.release_tail(stop, Duration::ZERO) {
+                let Finish::Transcribe(clip) = capture.finish_with_tail(stop, tail) else {
+                    panic!("lost the last word")
+                };
+                let cut = sealed.expect("the last word should already be queued");
+                assert!(cut > 1320 * 16 && cut <= clip.samples.len());
+                assert!(clip.samples[cut..].iter().all(|&s| s == 0.0));
+                crate::labs::apply(&Default::default());
+                return;
+            }
+        }
+        panic!("tail did not finish");
     }
 
     #[test]
