@@ -228,6 +228,7 @@ pub struct WindowsPaster {
     /// one before it only while this revision is unchanged.
     activity: InputActivity,
     continuation: Continuation,
+    pasted_into: Option<CaptureWindow>,
 }
 
 type ClipboardRestore = SharedClipboardRestore<ClipboardSnapshot, u32>;
@@ -241,6 +242,7 @@ impl WindowsPaster {
             paste_with_shift,
             activity,
             continuation: Continuation::default(),
+            pasted_into: None,
         })
     }
 
@@ -259,6 +261,7 @@ impl WindowsPaster {
         return_to: Option<CaptureWindow>,
         standalone: bool,
     ) -> Result<Paste> {
+        self.pasted_into = None;
         if text.trim().is_empty() {
             return Err(eyre!("refusing to paste an empty transcript"));
         }
@@ -366,6 +369,7 @@ impl WindowsPaster {
             target.application.as_deref(),
             shift_paste(shift, self.paste_with_shift.load(Ordering::Relaxed)),
         );
+        let pasted_into = CaptureWindow::read();
         if let Err(error) = send_paste_shortcut(shift) {
             // Windows refused the chord, so nothing was pasted: the
             // transcript stays on the clipboard for a manual Ctrl+V or Paste
@@ -376,6 +380,7 @@ impl WindowsPaster {
                 .keep();
             return Err(error);
         }
+        self.pasted_into = pasted_into;
         // Only a paste that reached the app is continued by the next one, and
         // a standalone paste ends the continuation instead.
         self.continuation.record(revision, !standalone, text);
@@ -401,7 +406,7 @@ impl WindowsPaster {
     /// during the wait, the text stays unsent rather than Return reaching
     /// that window.
     pub fn press_return(&mut self) -> Result<bool> {
-        let pasted_into = CaptureWindow::read();
+        let pasted_into = self.pasted_into.take();
         // Return sends the message, so the next dictation starts a new one,
         // as macOS's Send mode ends its continuation.
         self.continuation.clear();
