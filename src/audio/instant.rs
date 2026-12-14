@@ -534,7 +534,10 @@ mod clock_tests {
         let first = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
         let resumed = later(first, Duration::from_secs(2));
         let qpc = CaptureInstant::from_nanos(90_000_000_000);
-        assert_eq!(clock.captured_through_at(qpc, FRAMES, RATE, resumed), resumed);
+        assert_eq!(
+            clock.captured_through_at(qpc, FRAMES, RATE, resumed),
+            resumed
+        );
         let next = clock.captured_through_at(later(qpc, period()), FRAMES, RATE, resumed);
         assert_eq!(next, later(resumed, period()));
     }
