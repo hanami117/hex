@@ -4,6 +4,7 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Atom<'a> {
     pub core: &'a str,
+    model_word: &'a str,
     pub trailing_sep: &'a str,
 }
 
@@ -63,17 +64,15 @@ impl<'a> Atoms<'a> {
             }
             out.items.push(Atom {
                 core: &text[start..core_end],
+                model_word: text[start..pos].trim_end(),
                 trailing_sep: &text[core_end..pos],
             });
         }
         out
     }
 
-    pub fn model_words(&self) -> Vec<String> {
-        self.items
-            .iter()
-            .map(|a| format!("{}{}", a.core, a.trailing_sep.trim_end()))
-            .collect()
+    pub fn model_words(&self) -> Vec<&'a str> {
+        self.items.iter().map(|a| a.model_word).collect()
     }
 }
 

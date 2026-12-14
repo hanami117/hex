@@ -26,7 +26,7 @@ pub(in crate::dictation::cleanup::v2) const PUNCT_NAMES: [&str; 9] = [
 pub(in crate::dictation::cleanup::v2) const CASE_NAMES: [&str; 4] =
     ["KEEP_RAW", "CAP_FIRST", "LOWER_FIRST", "ALL_CAPS"];
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Asr {
     #[default]

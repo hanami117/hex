@@ -484,6 +484,12 @@ impl Profiles {
             || (profile.prompt_rewrite && crate::dictation::prompt_rewrite::runs_here())
     }
 
+    #[cfg(all(target_os = "macos", not(test)))]
+    pub(crate) fn preview_corrections(&self, text: &str) -> String {
+        let labs = DictationLabs::current();
+        self.corrected(&self.default, text, "en", Source::Dictation, labs)
+    }
+
     fn corrected(
         &self,
         profile: &Profile,

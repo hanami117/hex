@@ -4,7 +4,7 @@ use unicode_normalization::UnicodeNormalization;
 
 /// Custom vocabulary and learned terms, held word by word the way the guard
 /// compares words. Only a correction or a repeat removes one.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ProtectedTerms(HashSet<String>);
 
 impl ProtectedTerms {
@@ -29,6 +29,14 @@ impl ProtectedTerms {
 /// A word as it is compared: lowercased and composed, without leading
 /// punctuation (but "$", "#") or trailing punctuation (but "%").
 fn bare(word: &str) -> String {
+    if word.is_ascii() {
+        return word
+            .trim_start_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '#'))
+            })
+            .trim_end_matches(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '%')))
+            .to_ascii_lowercase();
+    }
     let lowered: String = word.to_lowercase().nfc().collect();
     lowered
         .trim_start_matches(|ch| !(is_word_character(ch) || ch == '$' || ch == '#'))
