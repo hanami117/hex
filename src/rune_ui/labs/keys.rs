@@ -25,6 +25,7 @@ pub(super) fn row_key(lab: super::Lab) -> &'static str {
         Feature::ShareShortcut => "lab-share-shortcut",
         Feature::UnloadIdle => "lab-unload-idle",
         Feature::KeepOnClipboard => "lab-keep-on-clipboard",
+        Feature::PasteDictationAudio => "lab-paste-dictation-audio",
         Feature::CopyOnly => "lab-copy-only",
         Feature::ReturnToApp => "lab-return-to-app",
         Feature::SpokenFormatting => "lab-spoken-formatting",
@@ -66,6 +67,7 @@ pub(super) fn row_key(lab: super::Lab) -> &'static str {
         Feature::StartInMenuBar => "lab-start-in-menu-bar",
         Feature::PauseMenu => "lab-pause-menu",
         Feature::CalendarMenu => "lab-calendar-menu",
+        Feature::HideUnansweredInvites => "lab-hide-unanswered-invites",
         Feature::CapsLockDictation => "lab-caps-lock-dictation",
         Feature::GnomeClipboardRestore => "lab-gnome-clipboard-restore",
         Feature::TypedText => "lab-typed-text",
@@ -137,5 +139,9 @@ pub(super) fn row_key(lab: super::Lab) -> &'static str {
         Feature::MediaNotes => "lab-media-notes",
         Feature::LongDictation => "lab-long-dictation",
         Feature::OnlyMyLanguages => "lab-only-my-languages",
+        Feature::SettingsRows => "lab-settings-rows",
+        Feature::SidebarSearch => "lab-sidebar-search",
+        Feature::ToggleStopImmediately => "lab-toggle-stop-immediately",
+        Feature::MeetingExcludeDictation => "lab-meeting-exclude-dictation",
     }
 }

@@ -47,7 +47,7 @@ use serde_json::json;
 use crate::app_settings::{AppSettings, OPTION_KEY_MASK, RIGHT_OPTION_MASK};
 use crate::audio::CaptureInstant;
 use crate::audio::recording_environment::RecordingEnvironmentController;
-use crate::dictation::audio::DictationAudio;
+use crate::dictation::audio::{DictationAudio, FinishTail, ListenerQueues};
 use crate::dictation::context::ContextSnapshot;
 use crate::dictation::indicator::DictationIndicatorEvent;
 use crate::dictation::modes::output::{PreparedTranscript, prepare_transcript};
@@ -120,6 +120,7 @@ enum MainObservation {
     Stop {
         t_stop_key: Instant,
         stop_at: CaptureInstant,
+        tail: FinishTail,
     },
     Pasted {
         t_visible_insert: Instant,
@@ -346,12 +347,17 @@ pub fn run(config: Config) -> Result<()> {
                         start_at: capture_at,
                     });
                 }
-                Some(HotkeyAction::Finish) => {
+                Some(HotkeyAction::Finish | HotkeyAction::FinishNow) => {
                     let _ =
                         monitor_hud_tx.send((DictationIndicatorEvent::Finishing, Instant::now()));
                     let _ = monitor_obs_tx.send(MainObservation::Stop {
                         t_stop_key: now,
                         stop_at: capture_at,
+                        tail: if action == Some(HotkeyAction::FinishNow) {
+                            FinishTail::Immediate
+                        } else {
+                            FinishTail::After(POST_RELEASE_TAIL)
+                        },
                     });
                 }
                 _ => {}
@@ -513,7 +519,10 @@ pub fn run(config: Config) -> Result<()> {
                     0,
                     None,
                     env_controller.clone(),
-                    PendingInputEvents::default(),
+                    ListenerQueues {
+                        pending_input: PendingInputEvents::default(),
+                        wake: Default::default(),
+                    },
                     config.release_mic_idle,
                     Some(engine.clone()),
                 )?;
@@ -593,18 +602,19 @@ pub fn run(config: Config) -> Result<()> {
 
                 // 2. Tap-to-stop: post real AppKit FlagsChanged Right Option down.
                 post_flags_event(window_number, RIGHT_OPTION_KEY_CODE, RIGHT_OPTION_FLAGS);
-                let (t_stop_key, stop_at) = match obs_rx.recv_timeout(Duration::from_secs(5))? {
+                let (t_stop_key, stop_at, tail) = match obs_rx.recv_timeout(Duration::from_secs(5))? {
                     MainObservation::Stop {
                         t_stop_key,
                         stop_at,
-                    } => (t_stop_key, stop_at),
+                        tail,
+                    } => (t_stop_key, stop_at, tail),
                     other => return Err(eyre!("expected Stop observation, got {other:?}")),
                 };
 
                 // Real Hex finish_hotkey_dictation + finish_with_tail:
                 let t_finish_call = Instant::now();
                 let _ = dictation_audio.become_intentional(stop_at);
-                let clip = match dictation_audio.finish_with_tail(stop_at, POST_RELEASE_TAIL)? {
+                let clip = match dictation_audio.finish_with_tail(stop_at, tail)? {
                     Finish::Transcribe(clip) => clip,
                     Finish::Discard => return Err(eyre!("clip was discarded on trial {trial}")),
                 };

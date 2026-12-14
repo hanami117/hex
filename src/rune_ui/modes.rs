@@ -20,7 +20,7 @@ use super::controls::{
     ButtonKind, DESCRIPTION, Highlight, METRICS, Paint, button, card, note, page, section,
     section_with, setting_row,
 };
-use super::lists::{LIST_COLUMN_PL, list_row, remove_button, source_list};
+use super::lists::{list_row, remove_button, source_list};
 use super::models::{self, Target};
 use super::{Menu, Ui};
 use crate::app_settings::{AppSettings, DictationMode};
@@ -505,6 +505,14 @@ fn add_mode(ui: &mut Ui) {
     }
 }
 
+pub(super) fn cancel_delete(ui: &mut Ui, tx: &mut rune::Tx) -> bool {
+    let armed = ui.modes.delete_armed.take().is_some();
+    if armed {
+        tx.focus("delete-mode", tx.focus_visible());
+    }
+    armed
+}
+
 fn delete_mode(ui: &mut Ui) {
     let Selection::Custom(index) = ui.modes.selected else {
         return;
@@ -777,8 +785,8 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
         .label(tr("Add mode"))
         .on_press(add_mode)
         .build(p.k)
-        .key("add-mode");
-    let c = &p.k.c;
+        .key("add-mode")
+        .help(tr("Add mode"));
     let mut list = col().key("modes-list");
     list = list.child(mode_row(
         p,
@@ -814,25 +822,8 @@ pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> (Vec<El>, El) {
             Selection::Custom(index),
         ));
     }
-    let list = col()
-        .key("modes-column")
-        .w(LIST_WIDTH)
-        .h_full()
-        .pl(LIST_COLUMN_PL)
-        .pr(8.0)
-        .child(super::scroll_body(p.k, "modes-scroll", source_list(list)));
-    let body = row()
-        .key("modes-body")
-        .grow(1.0)
-        .shrink()
-        .child(list)
-        .child(
-            el().key("modes-rule")
-                .w(p.hair)
-                .h_full()
-                .fill(c.border_weak),
-        )
-        .child(detail(ui, p, layer));
+    let list = super::scroll_body(p.k, "modes-scroll", source_list(list));
+    let body = super::lists::split(p, "modes-body", LIST_WIDTH, list, detail(ui, p, layer));
     (vec![add], body)
 }
 
@@ -855,7 +846,7 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
     let Some(current) = mode(&ui.settings, selection) else {
         return el();
     };
-    let mut content = page("mode-detail-content");
+    let mut content = page(p, "mode-detail-content");
     content = content.child(basics(ui, p, selection, current, layer));
     content = content.child(corrections(ui, p));
     content = content.child(processing(ui, p, selection, current, layer));
@@ -870,7 +861,9 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                     "cancel-delete-mode",
                     tr("Cancel"),
                     ButtonKind::Secondary,
-                    |ui: &mut Ui, _| ui.modes.delete_armed = None,
+                    |ui: &mut Ui, tx| {
+                        cancel_delete(ui, tx);
+                    },
                 ))
                 .child(button(
                     p,
@@ -885,7 +878,10 @@ fn detail(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
                 "delete-mode",
                 tr("Delete mode"),
                 ButtonKind::Secondary,
-                |ui: &mut Ui, _| delete_mode(ui),
+                |ui: &mut Ui, tx| {
+                    delete_mode(ui);
+                    tx.focus("cancel-delete-mode", tx.focus_visible());
+                },
             )
         };
         content = content.child(row().key("delete-row").justify_end().child(action));
@@ -1228,7 +1224,7 @@ fn corrections(ui: &Ui, p: Paint) -> El {
             row()
                 .key(format!("correction{index}"))
                 .px(METRICS.row_px)
-                .py(6.0)
+                .min_h(METRICS.row_h)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -1243,7 +1239,7 @@ fn corrections(ui: &Ui, p: Paint) -> El {
                         .grow(1.0)
                         .shrink(),
                 )
-                .child(text("→").key("arrow").font(p.k.ty.ui).color(p.faint()))
+                .child(text("→").key("arrow").font(p.k.ty.ui).color(p.muted()))
                 .child(
                     TextInput::new(output)
                         .placeholder(tr("Replacement (e.g. OpenCode)"))
@@ -1263,7 +1259,7 @@ fn corrections(ui: &Ui, p: Paint) -> El {
                 )),
         );
     }
-    section_with(p, "corrections", tr("Corrections"), add.mr(-4.0), rows)
+    section_with(p, "corrections", tr("Corrections"), add, rows)
 }
 
 mod processing;
@@ -1272,8 +1268,7 @@ use processing::processing;
 // ---------------------------------------------------------------------------
 // Fixture
 
-/// Representative modes: a chat mode with corrections, rewriting, and
-/// transformations, and an empty one.
+/// Representative modes: a configured chat mode and an empty one.
 pub(super) fn fixture(ui: &mut Ui) {
     let mut chat = ui.settings.dictation_processing.default_mode.clone();
     chat.name = "Chat".into();
@@ -1329,8 +1324,7 @@ pub(super) fn fixture_catalog(ui: &mut Ui) {
         ),
         app("Zed", "/usr/share/applications/dev.zed.Zed.desktop"),
     ]);
-    // Stand-in icons, so renders never depend on the host's installed apps.
-    // Zed has none and keeps its monogram.
+    // Stand-in icons avoid host dependencies; Zed keeps its monogram.
     let cache = ui
         .modes
         .icon_cache
@@ -1550,5 +1544,23 @@ mod tests {
         assert!(!reorder_transformation(&mut transformations, "one", 0));
         assert!(!reorder_transformation(&mut transformations, "missing", 1));
         assert_eq!(transformations, ["one", "two"]);
+    }
+
+    #[test]
+    fn return_inserts_newline_in_mode_instructions() {
+        let mut rt = super::super::accessibility_tests::runtime("modes");
+        rt.update(|ui, _| {
+            ui.modes.editor.prompt = TextEdit::new("First paragraph");
+            ui.modes.editor.prompt.focused = true;
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.modes.editor.prompt.text, "First paragraph\n");
     }
 }

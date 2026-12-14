@@ -11,17 +11,22 @@ use color_eyre::eyre::{Result, eyre};
 
 #[cfg(test)]
 use crate::app_settings::HotkeyBinding;
-use crate::app_settings::{HOTKEY_MODIFIERS_MASK, RuntimeHotkey, RuntimeHotkeys};
+use crate::app_settings::{
+    FUNCTION_KEY_MASK, HOTKEY_MODIFIERS_MASK, RuntimeHotkey, RuntimeHotkeys,
+};
 use crate::audio::CaptureInstant;
 use crate::continuation::InputActivity;
+use crate::dictation::listener_wake::ListenerWake;
 use crate::dictation::{BOTH_SIDES_WINDOW, DOUBLE_TAP_WINDOW, MINIMUM_HOLD_DURATION};
 
 pub(crate) mod dictation_key;
 mod hotkey;
+mod hotkey_action;
 pub(crate) mod physical_keys;
 pub(crate) mod secure_input;
 mod tap;
-pub use hotkey::{DictationHotkey, HotkeyAction};
+pub use hotkey::DictationHotkey;
+pub use hotkey_action::HotkeyAction;
 use tap::*;
 
 const ESCAPE_KEY_CODE: u16 = 53;
@@ -30,6 +35,9 @@ const ESCAPE_KEY_CODE: u16 = 53;
 const CAPS_LOCK_KEY_CODE: u16 = 57;
 /// The key code the Globe (Fn) key reports in its own key events.
 const GLOBE_KEY_CODE: u16 = 179;
+/// The key code a flags change carries when no key made it: macOS sends one
+/// beside Mission Control (F3), sometimes with the Fn flag set mid-gesture.
+const NO_KEY_CODE: u16 = 0;
 
 const EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const EVENT_LEFT_MOUSE_UP: u32 = 2;
@@ -397,7 +405,9 @@ impl InputActivity {
 }
 
 impl InputMonitor {
-    pub fn start() -> Result<Self> {
+    /// `wake` is rung after each event is queued, so the listener's idle
+    /// wait never sits on a press.
+    pub fn start(wake: ListenerWake) -> Result<Self> {
         let (sender, events) = mpsc::channel::<ObservedInputEvent>();
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let activity = InputActivity::default();
@@ -416,6 +426,7 @@ impl InputMonitor {
                 tap_pending,
                 tap_run_loop,
                 ready_sender,
+                wake,
             )
         });
         ready_receiver
@@ -443,13 +454,6 @@ impl InputMonitor {
             .policy
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = policy;
-    }
-
-    /// Wait on the event tap instead of the microphone so a key wakes
-    /// the listener even when audio is idle. Drain meters every 10 ms.
-    pub fn wait_for_edge(&self, recording: bool) -> Option<ObservedInputEvent> {
-        let timeout = Duration::from_millis(if recording { 10 } else { 20 });
-        self.events.recv_timeout(timeout).ok()
     }
 
     pub fn pending_events(&self) -> PendingInputEvents {
@@ -539,14 +543,21 @@ struct InputSink {
     sender: Mutex<Sender<ObservedInputEvent>>,
     pending: PendingInputEvents,
     next_sequence: AtomicU64,
+    /// Wakes the listener's idle wait once the event is queued (#4021).
+    wake: ListenerWake,
 }
 
 impl InputSink {
-    fn new(sender: Sender<ObservedInputEvent>, pending: PendingInputEvents) -> Self {
+    fn new(
+        sender: Sender<ObservedInputEvent>,
+        pending: PendingInputEvents,
+        wake: ListenerWake,
+    ) -> Self {
         Self {
             sender: Mutex::new(sender),
             pending,
             next_sequence: AtomicU64::new(0),
+            wake,
         }
     }
 
@@ -565,7 +576,9 @@ impl InputSink {
                 capture_at,
             })
             .is_ok();
-        if !sent {
+        if sent {
+            self.wake.ring();
+        } else {
             self.pending.acknowledge(sequence);
         }
         sent
@@ -584,6 +597,8 @@ struct EventTapContext {
     /// The microphone key's presses the session tap took, with their releases.
     microphone_key: Mutex<crate::app_settings::MicrophoneKey>,
     shortcut_suppression: Mutex<ShortcutSuppression>,
+    /// Whether the session tap's last flags change held Fn.
+    function_held: AtomicBool,
 }
 
 unsafe extern "C" fn physical_event_callback(
@@ -666,6 +681,19 @@ fn is_chord_evidence(code: u16, flags: u64, hotkeys: RuntimeHotkeys) -> bool {
 /// that holds Fn, it is the shortcut itself, never a chord.
 fn is_own_globe_key(code: u16, binding: RuntimeHotkey) -> bool {
     code == GLOBE_KEY_CODE && binding.modifiers.function && binding.key_code != Some(code)
+}
+
+/// A flags change no key made (Mission Control's, during a trackpad
+/// gesture) keeps Fn as it was: it can neither press nor release it. Only
+/// the Globe key's own flags change moves Fn.
+fn keyless_function_kept(code: u16, flags: u64, function_held: bool) -> u64 {
+    if code != NO_KEY_CODE {
+        flags
+    } else if function_held {
+        flags | FUNCTION_KEY_MASK
+    } else {
+        flags & !FUNCTION_KEY_MASK
+    }
 }
 
 /// HID-tap timestamps arrive as Mach ticks on Apple Silicon and as
@@ -826,7 +854,17 @@ unsafe extern "C" fn event_callback(
     let input = match event_type {
         EVENT_FLAGS_CHANGED => {
             // SAFETY: CoreGraphics supplied a valid event to this callback.
-            let flags = unsafe { CGEventGetFlags(event) };
+            let (flags, code) = unsafe {
+                (
+                    CGEventGetFlags(event),
+                    CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE) as u16,
+                )
+            };
+            let held = context.function_held.load(Ordering::Relaxed);
+            let flags = keyless_function_kept(code, flags, held);
+            context
+                .function_held
+                .store(flags & FUNCTION_KEY_MASK != 0, Ordering::Relaxed);
             InputEvent::Flags(crate::app_settings::normalized_modifier_flags(
                 flags,
                 physical_keys::snapshot(),
