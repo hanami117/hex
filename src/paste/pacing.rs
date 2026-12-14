@@ -4,8 +4,7 @@
 //! and can read a shortcut posted in one instant as its bare key, typing "v"
 //! instead of pasting (#1048). They keep [`REMOTE_GAP`] between events. A
 //! local app reads the modifier flags every event carries, so it gets
-//! [`LOCAL_GAP`], and the paste lands about 36 ms sooner. An app Hex can't
-//! name gets the remote pace.
+//! [`LOCAL_GAP`], while an app Hex can't name gets the remote pace.
 
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ pub(crate) const REMOTE_GAP: Duration = Duration::from_millis(15);
 
 /// The pause between a shortcut's events for a local app: enough for the
 /// window server to stamp each event in order.
-pub(crate) const LOCAL_GAP: Duration = Duration::from_millis(3);
+pub(crate) const LOCAL_GAP: Duration = Duration::from_micros(500);
 
 /// The pause between Return's down and up for a local app. Return carries no
 /// modifier a client could lose track of.
