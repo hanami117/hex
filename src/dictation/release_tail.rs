@@ -171,8 +171,7 @@ impl VoiceTrack {
                 // Invalid input is unknown, never evidence for an early stop.
                 level.quiet &= self.frame.iter().all(|sample| sample.is_finite());
                 self.heard_speech |= level.speech;
-                let q1 = level.quiet
-                    || Self::classify_half(&self.speech, &self.frame[Self::HALF_FRAME..]);
+                let q1 = Self::classify_half(&self.speech, &self.frame[Self::HALF_FRAME..]);
                 self.flags.push_back(level);
                 self.push_half_quiet(q1);
                 self.frame.clear();
@@ -522,6 +521,23 @@ mod tests {
             CaptureInstant::ZERO + Duration::from_millis(1_100),
         );
         recording
+    }
+
+    #[test]
+    fn a_quiet_frame_cannot_hide_energy_in_its_second_half() {
+        let mut voice = VoiceTrack::default();
+        voice.extend(&[0.0; VoiceTrack::FRAME]);
+
+        // This tail is above the quiet threshold on its own, but the
+        // preceding silence brings the combined 20 ms frame below it.
+        let mut frame = [0.0; VoiceTrack::FRAME];
+        for (i, sample) in frame[VoiceTrack::HALF_FRAME..].iter_mut().enumerate() {
+            *sample = if i % 2 == 0 { 0.0004 } else { -0.0004 };
+        }
+        voice.extend(&frame);
+        assert!(voice.is_quiet(1));
+        assert!(voice.is_half_quiet(2));
+        assert!(!voice.is_half_quiet(3), "the ending is not quiet");
     }
 
     #[test]
