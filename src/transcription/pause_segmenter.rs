@@ -102,6 +102,10 @@ impl SpeechFrames {
         level <= (floor.max(LOWEST_FLOOR_DB) + QUIET_MARGIN_DB).max(QUIET_MINIMUM_DB)
     }
 
+    pub(crate) fn floor_db(&self) -> Option<f32> {
+        self.floor_db
+    }
+
     /// Whether `frame`, the next `FRAME_SAMPLES` samples, is speech.
     pub(crate) fn is_speech(&mut self, frame: &[f32]) -> bool {
         self.classify(frame).speech
