@@ -89,10 +89,6 @@ let
       rev = "21b8b993dd96148fcda3d74081eb30c9cf01a5e6";
       hash = "sha256-yQAW/R1XbBGGyJvkNrRzG72p87xoIQFzODiI44wGz30=";
     };
-    "transcribe-cpp-sys-0.6.0" = {
-      rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e";
-      hash = "sha256-BSVlIvzY3bTPEZNY4VOZHfoWrwkWM644ls/diJ+9VCo=";
-    };
   };
   # The vendor tree names every Git crate `<name>-<version>`, so the rune
   # package's directory follows its key in the table above.
@@ -112,6 +108,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
       ../.cargo
       ../build.rs
       ../crates
+      ../vendor/transcribe.cpp
       ../src
       ../tests
       ../native
