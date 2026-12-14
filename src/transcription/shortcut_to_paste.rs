@@ -481,6 +481,7 @@ pub fn run(config: Config) -> Result<()> {
                     "model": selection.model.as_str(),
                     "language": selection.language,
                     "toggle_mode": toggle_enabled,
+                    "toggle_stop_immediately": crate::labs::toggle_stop_immediately(),
                     "cohere_fast": cohere_fast,
                     "clean_up_what_i_say": clean_up_enabled,
                     "release_mic_idle": config.release_mic_idle,

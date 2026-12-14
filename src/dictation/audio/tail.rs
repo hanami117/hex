@@ -10,9 +10,9 @@ use crate::dictation::{MAX_PADDED_GAP, POST_RELEASE_TAIL, ReleaseTail, TAIL_DELI
 /// How much audio past its boundary a finish keeps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FinishTail {
-    /// Up to this much, waiting a bounded time for it (longer while speech
-    /// carries on). A nonzero tail announces the stop itself; zero keeps
-    /// nothing past the boundary and leaves the stop cue to the caller.
+    /// POST_RELEASE_TAIL selects the adaptive speech tail and stop cue.
+    /// Zero keeps only audio through the boundary, leaving the cue to the
+    /// caller. Other durations are unsupported.
     After(Duration),
     /// Labs › Stop immediately in Toggle mode: the audio through the
     /// boundary, still waiting for a late buffer that holds it, and nothing

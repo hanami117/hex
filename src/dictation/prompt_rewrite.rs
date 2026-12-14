@@ -154,7 +154,7 @@ fn rewrite(text: &str) -> Outcome {
     };
     match outcome {
         Ok(answer) => {
-            let prompt = tidy(&without_empty_sections(&answer), text);
+            let prompt = without_empty_sections(&tidy(&answer, text));
             if let Some(reason) = rejection(text, &prompt) {
                 return refused(reason);
             }
@@ -186,6 +186,21 @@ const PLACEHOLDERS: &[&str] = &[
     "no open questions",
     "not specified",
     "unspecified",
+    "ninguna",
+    "ninguno",
+    "aucune",
+    "aucun",
+    "keine",
+    "nenhuma",
+    "nenhum",
+    "brak",
+    "нет",
+    "немає",
+    "nincs",
+    "yok",
+    "无",
+    "無",
+    "なし",
 ];
 
 /// `answer` without any section whose every item is a placeholder such as
@@ -241,7 +256,11 @@ fn is_heading(line: &str) -> bool {
 /// A list item that only says the section is empty.
 fn is_placeholder(item: &str) -> bool {
     let text = item.trim().trim_start_matches("- ").trim();
-    let text = text.strip_suffix('.').unwrap_or(text).trim().to_lowercase();
+    let text = text
+        .strip_suffix(['.', '。'])
+        .unwrap_or(text)
+        .trim()
+        .to_lowercase();
     PLACEHOLDERS.contains(&text.as_str())
 }
 
@@ -334,6 +353,14 @@ mod tests {
             button works."
         );
         assert_eq!(rejection(dictated, &prompt), None);
+    }
+
+    #[test]
+    fn translated_placeholders_drop_only_empty_sections() {
+        for item in ["Ninguna.", "Aucune.", "なし。"] {
+            let prompt = format!("Fix it.\n\nQuestions:\n- {item}");
+            assert_eq!(without_empty_sections(&prompt), "Fix it.");
+        }
     }
 
     #[test]

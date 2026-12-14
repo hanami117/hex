@@ -463,6 +463,9 @@ impl DictationAudio {
     /// audio through `at + tail` when the capture would be transcribed.
     pub fn finish_with_tail(&self, at: CaptureInstant, tail: FinishTail) -> Result<Finish> {
         match tail {
+            FinishTail::After(tail) if !tail.is_zero() && tail != super::POST_RELEASE_TAIL => {
+                Err(eyre!("unsupported dictation release tail: {tail:?}"))
+            }
             FinishTail::After(tail) => self.call(|reply| Command::Finish { at, tail, reply }),
             FinishTail::Immediate => self.call(|reply| Command::FinishImmediately { at, reply }),
         }
