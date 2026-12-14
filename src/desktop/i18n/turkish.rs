@@ -496,6 +496,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("(nothing)", "(boş)"),
     ("Replace words", "Kelimeleri değiştir"),
     ("Rewrite with OpenCode", "OpenCode ile yeniden yaz"),
+    ("Rewrite with Codex", "Codex ile yeniden yaz"),
     ("Lowercase", "Küçük harf"),
     ("Lowercases everything", "Her şeyi küçük harfe çevirir"),
     ("No final period", "Sonda nokta yok"),

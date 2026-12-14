@@ -1265,6 +1265,14 @@ fn corrections(ui: &Ui, p: Paint) -> El {
 mod processing;
 use processing::processing;
 
+pub(super) fn rewrite_title() -> &'static str {
+    if crate::labs::codex() && !super::platform_settings::opencode_managed() {
+        "Rewrite with Codex"
+    } else {
+        "Rewrite with OpenCode"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture
 

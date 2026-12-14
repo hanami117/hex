@@ -507,6 +507,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("(nothing)", "(rien)"),
     ("Replace words", "Remplacer des mots"),
     ("Rewrite with OpenCode", "Réécrire avec OpenCode"),
+    ("Rewrite with Codex", "Réécrire avec Codex"),
     ("Lowercase", "Minuscules"),
     ("Lowercases everything", "Met tout en minuscules"),
     ("No final period", "Sans point final"),

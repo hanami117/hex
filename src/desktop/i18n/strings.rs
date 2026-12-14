@@ -402,6 +402,7 @@ pub(super) const TRANSLATIONS: &[(&str, [&str; 6])] = &[
     ("(nothing)", ["(nic)", "（无）", "（なし）", "(nichts)", "(nada)", "(нічого)"]),
     ("Replace words", ["Zamień słowa", "替换词语", "単語を置き換え", "Wörter ersetzen", "Reemplazar palabras", "Замінити слова"]),
     ("Rewrite with OpenCode", ["Przepisz z OpenCode", "用 OpenCode 改写", "OpenCode で書き直す", "Mit OpenCode umschreiben", "Reescribir con OpenCode", "Переписати з OpenCode"]),
+    ("Rewrite with Codex", ["Przepisz z Codex", "用 Codex 改写", "Codex で書き直す", "Mit Codex umschreiben", "Reescribir con Codex", "Переписати з Codex"]),
     ("Lowercase", ["Małe litery", "小写", "小文字", "Kleinbuchstaben", "Minúsculas", "Малі літери"]),
     ("Lowercases everything", ["Zmienia wszystko na małe litery", "全部转为小写", "すべて小文字にします", "Schreibt alles klein", "Pone todo en minúsculas", "Робить усе малими літерами"]),
     ("No final period", ["Bez kropki na końcu", "去掉末尾句号", "最後の句点なし", "Kein Schlusspunkt", "Sin punto final", "Без крапки в кінці"]),

@@ -71,6 +71,9 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
     let mut c = Catalog::default();
     general(ui, &mut c);
     output(ui, &mut c);
+    if Pane::Modes.shown(ui) {
+        mode_settings(ui, &mut c);
+    }
     meetings(ui, &mut c);
     #[cfg(hex_capture)]
     annotate(ui, &mut c);
@@ -122,6 +125,64 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
     }
     c.all.extend(labs::search_entries(ui).map(Entry::from));
     c.all
+}
+
+/// Only index the selected mode's visible controls, never its name or prompt.
+fn mode_settings(ui: &Ui, c: &mut Catalog) {
+    let pane = Pane::Modes;
+    let Some(mode) = modes::mode(&ui.settings, ui.modes.selected) else {
+        return;
+    };
+    if ui.modes.selected == modes::Selection::Default {
+        c.add(pane, "global", None, tr_both("Global"));
+    } else {
+        c.add(pane, "name", None, tr_both("Name"));
+        c.add(pane, "applications-row", None, tr_both("Applications"));
+    }
+    let section = Some(tr("Processing"));
+    c.add(
+        pane,
+        "processing-enabled",
+        section,
+        tr_both(modes::rewrite_title()),
+    );
+    for (feature, key, title) in [
+        (Feature::NeutralVoice, "neutral-voice", "Neutral voice"),
+        (
+            Feature::PromptRewrite,
+            "prompt-rewrite",
+            "Rewrite as a prompt",
+        ),
+    ] {
+        if feature.on_this_os() && feature.on(&ui.settings) && feature.managed().is_none() {
+            c.add(pane, key, section, tr_both(title));
+        }
+    }
+    let processing = &mode.post_processing;
+    if !processing.enabled || platform_settings::opencode_managed() {
+        return;
+    }
+    if !crate::labs::codex() {
+        c.add(pane, "opencode-model", section, tr_both("OpenCode model"));
+        if let Some(catalog) = ui.models.catalog()
+            && !crate::desktop::opencode_catalog::model_variants(
+                catalog,
+                processing.model.as_deref(),
+            )
+            .is_empty()
+        {
+            c.add(pane, "thinking", section, tr_both("Thinking"));
+        }
+    }
+    if Feature::SkipShortRewrites.on(&ui.settings) {
+        c.add(
+            pane,
+            "skip-short-rewrites",
+            section,
+            tr_both("Skip for short dictations"),
+        );
+    }
+    c.add(pane, "deadline", section, tr_both("Deadline"));
 }
 
 fn general(ui: &Ui, c: &mut Catalog) {

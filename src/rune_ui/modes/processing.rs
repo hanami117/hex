@@ -8,12 +8,8 @@ pub(super) fn processing(
     layer: &mut Vec<El>,
 ) -> El {
     if super::super::platform_settings::opencode_managed() {
-        let row = super::super::controls::managed_row(
-            p,
-            "processing-enabled",
-            None,
-            tr("Rewrite with OpenCode"),
-        );
+        let row =
+            super::super::controls::managed_row(p, "processing-enabled", None, tr(rewrite_title()));
         let mut rows = vec![row];
         rows.extend(neutral_voice::row(ui, p));
         rows.extend(prompt_rewrite::row(ui, p));
@@ -21,7 +17,7 @@ pub(super) fn processing(
     }
     let enabled = current.post_processing.enabled;
     let codex = crate::labs::codex();
-    let label = super::super::notes_writer::provider_text(tr("Rewrite with OpenCode"));
+    let label = tr(rewrite_title());
     let can_toggle = enabled || codex || ui.models.available();
     let toggle = Switch::new(enabled)
         .disabled(!can_toggle)
@@ -34,7 +30,7 @@ pub(super) fn processing(
         })
         .build(p.k)
         .key("processing-toggle")
-        .label(label.clone());
+        .label(label);
     let reason = if can_toggle {
         Some(super::super::notes_writer::provider_text(tr(
             "Sends the transcript to your OpenCode model",
@@ -45,7 +41,7 @@ pub(super) fn processing(
     let mut rows = vec![setting_row(
         p,
         "processing-enabled",
-        &label,
+        label,
         reason.as_deref(),
         toggle,
     )];

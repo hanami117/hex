@@ -496,6 +496,7 @@ const TRANSLATIONS: &[(&str, &str)] = &[
     ("(nothing)", "(semmi)"),
     ("Replace words", "Szavak cseréje"),
     ("Rewrite with OpenCode", "Átfogalmazás OpenCode-dal"),
+    ("Rewrite with Codex", "Átfogalmazás Codexszel"),
     ("Lowercase", "Kisbetűs"),
     ("Lowercases everything", "Minden betűt kisbetűssé alakít"),
     ("No final period", "Nincs záró pont"),
