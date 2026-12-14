@@ -18,12 +18,10 @@ type Scanned = Option<(i32, PathBuf, bool)>;
 static SCANNED: Mutex<Scanned> = Mutex::new(None);
 
 /// Whether the app in front embeds a Chromium 155 or 156 framework.
-pub(super) fn frontmost_has_clipboard_race() -> bool {
-    let Some(bundle) = crate::dictation::context::frontmost_bundle_path() else {
-        return false;
-    };
-    let pid = crate::dictation::context::frontmost_pid();
-    scanned_once(&SCANNED, pid, &bundle, has_clipboard_race)
+pub(super) fn app_has_clipboard_race(app: &crate::dictation::context::PasteApp) -> bool {
+    app.path
+        .as_deref()
+        .is_some_and(|bundle| scanned_once(&SCANNED, Some(app.pid), bundle, has_clipboard_race))
 }
 
 /// `scan`'s answer for `bundle`, reused while the same process (`pid`)

@@ -213,6 +213,9 @@ impl Paster {
     }
 
     pub fn prepare(&mut self) {
+        // Scan the current bundle while recording. Delivery checks the
+        // frontmost app again and only reuses a matching PID and path.
+        let _ = typing_for_frontmost();
         let change_count = self.clipboard.changeCount();
         if self
             .prepared_clipboard
@@ -307,8 +310,8 @@ impl Paster {
         // Paste Last rechecks the app and field it captured, so a new focus
         // never receives an older dictation or capture.
         let focused = || target.is_none_or(|check| check());
-        let bundle_id = crate::dictation::context::frontmost_bundle_id();
-        match typing_for_frontmost(bundle_id.as_deref()) {
+        let (bundle_id, typing) = typing_for_frontmost();
+        match typing {
             Some(_) if target.is_some() && text.contains(['\r', '\n']) => {
                 return Err(eyre!(
                     "this app requires typing; Paste Last cannot type line breaks"
@@ -548,11 +551,20 @@ impl Paster {
 /// How this paste inserts the text, or `None` for a clipboard paste. The
 /// bundle identifier decides first, so a remote desktop client never pays for
 /// the Chromium check; every other app keeps it.
-fn typing_for_frontmost(bundle_id: Option<&str>) -> Option<Typing> {
-    if bundle_id.is_some_and(|id| gets_typed_text(id, crate::labs::horizon_typing())) {
-        return Some(Typing::Paced);
-    }
-    chromium::frontmost_has_clipboard_race().then_some(Typing::Burst)
+fn typing_for_frontmost() -> (Option<String>, Option<Typing>) {
+    let Some(app) = crate::dictation::context::frontmost_paste_app() else {
+        return (None, None);
+    };
+    let typing = if app
+        .bundle_id
+        .as_deref()
+        .is_some_and(|id| gets_typed_text(id, crate::labs::horizon_typing()))
+    {
+        Some(Typing::Paced)
+    } else {
+        chromium::app_has_clipboard_race(&app).then_some(Typing::Burst)
+    };
+    (app.bundle_id, typing)
 }
 
 /// Whether the app in front is a remote desktop client that gets typed text.
