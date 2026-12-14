@@ -142,6 +142,14 @@ impl PauseChunks {
         self.speculate
     }
 
+    /// Exercise the macOS English Nano path with synthetic audio on every
+    /// CI host, checking the real platform default before overriding it.
+    #[cfg(test)]
+    pub(crate) fn emulate_nano_speculation(&mut self) {
+        assert_eq!(self.speculate, cfg!(target_os = "macos"));
+        self.speculate = true;
+    }
+
     pub(crate) fn enable_preview(&mut self) {
         self.partials = Some(super::Partials::default());
     }
@@ -1247,6 +1255,7 @@ mod tests {
         let mut nano = selection();
         nano.model = TranscriptionModelId::CohereTranscribe2Nano;
         let mut chunks = PauseChunks::new(1, nano, Arc::default(), tx);
+        chunks.emulate_nano_speculation();
         let audio = utterance(&[(1_100, 100)], -75.0);
         chunks.observe(&audio[..1_000 * 16]);
         assert!(chunks.prepare_release(&audio[..1_000 * 16]));
@@ -1269,6 +1278,7 @@ mod tests {
         let mut nano = selection();
         nano.model = TranscriptionModelId::CohereTranscribe2Nano;
         let mut chunks = PauseChunks::new(1, nano, requests, tx);
+        chunks.emulate_nano_speculation();
         let audio = utterance(&[(1_000, 40), (100, 100)], -75.0);
         chunks.observe(&audio[..1_000 * 16]);
         assert!(chunks.prepare_release(&audio[..1_000 * 16]));
@@ -1302,6 +1312,7 @@ mod tests {
         let mut nano = selection();
         nano.model = TranscriptionModelId::CohereTranscribe2Nano;
         let mut chunks = PauseChunks::new(1, nano, Arc::default(), tx);
+        chunks.emulate_nano_speculation();
         // 1.0 s speech, 200 ms mid-sentence pause, 1.0 s speech, 200 ms final pause.
         let audio = utterance(&[(1_000, 200), (1_000, 200)], -75.0);
         let mut saw_cancelled_mid_preview = false;

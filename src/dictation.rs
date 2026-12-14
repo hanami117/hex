@@ -2964,6 +2964,16 @@ mod tests {
         }
     }
 
+    fn begin_nano_stream(capture: &mut DictationCapture, engine: &TranscriptionEngine) {
+        capture.begin_stream(engine);
+        let recording = capture.recording.as_mut().unwrap();
+        recording
+            .pause_chunks
+            .as_mut()
+            .unwrap()
+            .emulate_nano_speculation();
+    }
+
     #[test]
     fn nano_quiet_tail_waits_only_for_frames_touching_the_clip() {
         use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
@@ -2989,7 +2999,7 @@ mod tests {
                 .collect();
             capture.ingest(&samples, through);
             if capture.become_intentional(through) {
-                capture.begin_stream(&engine);
+                begin_nano_stream(&mut capture, &engine);
             }
         }
         let stop = start + Duration::from_secs(1);
@@ -3034,7 +3044,7 @@ mod tests {
                 .collect();
             capture.ingest(&samples, through);
             if capture.become_intentional(through) {
-                capture.begin_stream(&engine);
+                begin_nano_stream(&mut capture, &engine);
             }
             if through == stop {
                 capture.limit_stream_to(stop, POST_RELEASE_TAIL);
