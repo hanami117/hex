@@ -218,18 +218,14 @@ impl VoiceTrack {
     /// Check audio beyond an already verified pause through key-up.
     fn partial_frame_is_quiet(&self) -> bool {
         use crate::transcription::pause_segmenter::SpeechFrames;
-        if self.frame.is_empty() || !self.frame.iter().all(|s| s.is_finite()) {
+        // Even after a long pause, a few quiet samples at the start of a
+        // frame cannot rule out speech in the same 10 ms analysis window.
+        if self.frame.len() < Self::HALF_FRAME || !self.frame.iter().all(|s| s.is_finite()) {
             return false;
         }
         let Some(floor) = self.speech.floor_db() else {
             return false;
         };
-        if self.frame.len() < Self::HALF_FRAME {
-            // A mean taken over a few samples can hide even a loud click.
-            // Require every sample to be quiet, without subtracting DC.
-            let peak = self.frame.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
-            return SpeechFrames::quiet_at(20.0 * peak.max(1e-9).log10(), floor);
-        }
         SpeechFrames::quiet_at(SpeechFrames::level_db(&self.frame), floor)
     }
 
@@ -449,7 +445,6 @@ impl Recording {
         if end > complete
             && !(nano
                 && end == complete + 1
-                && (quiet >= 4 || self.voice.frame.len() >= VoiceTrack::HALF_FRAME)
                 && self.voice.consumed
                     >= samples_for(
                         self.pre_press + ended_at.duration_since(self.started_at) + tail,

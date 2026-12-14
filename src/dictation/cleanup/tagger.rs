@@ -128,7 +128,6 @@ impl<R: Runtime> Tagger<R> {
     /// Speculatively scores one candidate input on the tagger thread while the
     /// dictation is still finalizing. Never blocks the caller, skips itself if
     /// a real score request is waiting, and is reused only on exact input match.
-    #[cfg(not(test))]
     pub(super) fn prefetch(&self, input: R::Input) {
         let thread = self
             .thread
@@ -530,6 +529,29 @@ mod tests {
             assert!(Instant::now() < give_up, "never reached {wanted}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn only_an_exact_match_reuses_the_prefetched_score() {
+        let stub = Stub::default();
+        let tagger = Tagger::new(stub.clone());
+        tagger.score(vec![vec![1]], soon()).unwrap();
+
+        tagger.prefetch(vec![2, 3]);
+        eventually(&stub.runs, 2);
+        assert_eq!(
+            tagger.score(vec![vec![2, 3]], soon()).unwrap(),
+            [[2.0, 3.0]]
+        );
+        assert_eq!(stub.runs.load(Ordering::SeqCst), 2);
+
+        tagger.prefetch(vec![2, 3]);
+        eventually(&stub.runs, 3);
+        assert_eq!(
+            tagger.score(vec![vec![2, 4]], soon()).unwrap(),
+            [[2.0, 4.0]]
+        );
+        assert_eq!(stub.runs.load(Ordering::SeqCst), 4);
     }
 
     #[test]

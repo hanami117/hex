@@ -67,7 +67,7 @@ fn extra_row(ui: &Ui, p: Paint, index: usize, layer: &mut Vec<El>) -> CardRow {
         ));
     icon_described_row(
         p,
-        &format!("extra-dictation-{index}"),
+        EXTRA_SHORTCUT_KEYS[index],
         &KEYBOARD,
         &tr_fill("Extra shortcut {}", &(index + 1).to_string()),
         None,

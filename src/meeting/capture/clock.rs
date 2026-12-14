@@ -21,9 +21,22 @@ pub(super) struct CaptureClock {
     /// The smallest delivery delay seen: meeting-clock receipt less capture
     /// time, in nanoseconds.
     offset_ns: Option<i128>,
+    /// Whether this stream delivered its first packet; a new clock is a new
+    /// stream, and its first packet follows a break on the track.
+    started: bool,
 }
 
 impl CaptureClock {
+    /// Whether the packet about to be delivered is this stream's first: the
+    /// writer pads the break before it however short (#3926).
+    pub(super) fn starts_stream(&self) -> bool {
+        !self.started
+    }
+
+    pub(super) fn mark_delivered(&mut self) {
+        self.started = true;
+    }
+
     /// The meeting-clock time, in microseconds, of a chunk captured through
     /// `captured` and received at `received_us`. Never later than its receipt;
     /// a chunk that waited in the stream's queue keeps its capture time.
@@ -70,6 +83,17 @@ mod tests {
         assert_eq!(clock.arrival_us(at_ms(100), 400_000), 400_000);
         assert_eq!(clock.arrival_us(at_ms(200), 205_000), 205_000);
         assert_eq!(clock.arrival_us(at_ms(300), 900_000), 305_000);
+    }
+
+    #[test]
+    fn only_a_new_streams_first_packet_follows_a_break() {
+        let mut clock = CaptureClock::default();
+        assert!(clock.starts_stream());
+        clock.mark_delivered();
+        assert!(!clock.starts_stream());
+        // A switched or reopened input starts a new clock, and a new stream.
+        clock = CaptureClock::default();
+        assert!(clock.starts_stream());
     }
 
     #[test]

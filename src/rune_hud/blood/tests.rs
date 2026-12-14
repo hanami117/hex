@@ -154,8 +154,9 @@ fn live_pill_scene() {
         if let Some(dir) = &out {
             write_png(&dir.join(format!("{n:04}.png")), w, h, &pixels).unwrap();
         }
-        let body = pixels.chunks_exact(4).filter(|p| p[3] > 96).count();
-        let ink = pixels.chunks_exact(4).filter(|p| p[1] > 90).count();
+        let (rgba, _) = pixels.as_chunks::<4>();
+        let body = rgba.iter().filter(|p| p[3] > 96).count();
+        let ink = rgba.iter().filter(|p| p[1] > 90).count();
         let status = rt.state.model.status();
         match n {
             0 | 94 | 399 | 401 | 404..=406 => {

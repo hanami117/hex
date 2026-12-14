@@ -35,6 +35,8 @@ private struct BridgeEvent: Codable {
     let free: Bool
     let cancelled: Bool
     let declined: Bool
+    /// The user was invited and hasn't answered yet.
+    let pending: Bool
     let attendees: [String]
     let location: String?
     let notes: String?
@@ -175,9 +177,14 @@ public func hexCalendarEvents(_ fromMs: Double, _ toMs: Double, _ limit: Int32) 
             .sorted { $0.startDate < $1.startDate }
             .map { event -> BridgeEvent in
                 let attendees = (event.attendees ?? []) + (event.organizer.map { [$0] } ?? [])
-                let declined = attendees.contains { $0.isCurrentUser && $0.participantStatus == .declined }
+                let isSelf = { (participant: EKParticipant) in participant.isCurrentUser }
+                let declined = attendees.contains { isSelf($0) && $0.participantStatus == .declined }
+                let organizedBySelf = event.organizer.map(isSelf) ?? false
+                let pending = !organizedBySelf && (event.attendees ?? []).contains {
+                    isSelf($0) && $0.participantStatus == .pending
+                }
                 let others = attendees
-                    .filter { !$0.isCurrentUser && $0.participantType != .room && $0.participantType != .resource }
+                    .filter { !isSelf($0) && $0.participantType != .room && $0.participantType != .resource }
                     .map { $0.name ?? $0.url.absoluteString.replacingOccurrences(of: "mailto:", with: "", options: .caseInsensitive) }
                 return BridgeEvent(
                     id: event.eventIdentifier ?? event.calendarItemIdentifier,
@@ -189,6 +196,7 @@ public func hexCalendarEvents(_ fromMs: Double, _ toMs: Double, _ limit: Int32) 
                     free: event.availability == .free,
                     cancelled: event.status == .canceled,
                     declined: declined,
+                    pending: pending,
                     attendees: others,
                     location: event.location,
                     notes: event.notes.map { String($0.prefix(notesLimit)) },

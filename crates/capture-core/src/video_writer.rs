@@ -434,7 +434,7 @@ mod tests {
         assert!(refused.is_err(), "an error, not an Objective-C exception");
     }
 
-    /// Text-like marks scrolling a third of a page a frame: nearly every pixel changes.
+    /// Scroll two rows of text-like marks per frame to stress the encoder.
     fn busy_frames(
         (width, height): (usize, usize),
         count: usize,
@@ -442,7 +442,7 @@ mod tests {
         (0..count)
             .map(|index| {
                 let buffer = bgra(width, height, |x, y| {
-                    let line = y + index * 24;
+                    let line = y + index * 36;
                     let mark = (x.wrapping_mul(2_654_435_761) ^ line.wrapping_mul(40_503)) >> 7;
                     if x % 8 < 6 && line % 18 < 10 && mark % 3 == 0 {
                         [34, 30, 30, 255]

@@ -142,6 +142,15 @@ impl PauseChunks {
         self.speculate
     }
 
+    /// Exercise the macOS English Nano path with synthetic audio on every
+    /// CI host, checking the real platform default before overriding it.
+    #[cfg(test)]
+    pub(crate) fn emulate_nano_speculation(&mut self) {
+        let baseline = std::env::var_os("HEX_BENCH_BASELINE").is_some();
+        assert_eq!(self.speculate, cfg!(target_os = "macos") && !baseline);
+        self.speculate = true;
+    }
+
     pub(crate) fn enable_preview(&mut self) {
         self.partials = Some(super::Partials::default());
     }
@@ -611,14 +620,15 @@ pub(super) fn handle_chunk(
     let chunk_len = chunk.samples.len();
     // Only a confirmed positive from sample zero survives to release. A
     // preview may contain projected silence and never supplies this proof.
-    let unheard = if let Some(prefix) = &chunk.speech_prefix
+    let detected = if let Some(prefix) = &chunk.speech_prefix
         && crate::transcription::speech_detector::confirmed_prefix(&chunk.samples)
     {
         let _ = prefix.set(chunk_len);
-        false
+        Some(true)
     } else {
-        detector_heard_nothing(&chunk.samples)
+        crate::transcription::speech_detector::contains_speech(&chunk.samples)
     };
+    let unheard = detected == Some(false);
     if !worth_decoding(unheard, &chunk.samples) {
         entry.covered_samples += chunk_len;
         return;
@@ -656,6 +666,18 @@ pub(super) fn handle_chunk(
                 entry.languages.push(heard.language);
                 let start = entry.covered_samples;
                 entry.spans.push(start..start + chunk_len);
+            } else if detected == Some(true) {
+                // The detector confirmed speech in this chunk and the decoder
+                // returned none of it. Counting it as covered would let
+                // release reuse an empty prefix and drop the clause (#3900);
+                // fail the cache so release transcribes the whole clip.
+                tracing::warn!(
+                    session = chunk.session,
+                    chunk_ms = chunk_len / 16,
+                    "a pause chunk with speech decoded empty; transcribing the full clip"
+                );
+                entry.failed = true;
+                return;
             }
             entry.covered_samples += chunk_len;
             tracing::debug!(
@@ -1234,6 +1256,7 @@ mod tests {
         let mut nano = selection();
         nano.model = TranscriptionModelId::CohereTranscribe2Nano;
         let mut chunks = PauseChunks::new(1, nano, Arc::default(), tx);
+        chunks.emulate_nano_speculation();
         let audio = utterance(&[(1_100, 100)], -75.0);
         chunks.observe(&audio[..1_000 * 16]);
         assert!(chunks.prepare_release(&audio[..1_000 * 16]));
@@ -1256,6 +1279,7 @@ mod tests {
         let mut nano = selection();
         nano.model = TranscriptionModelId::CohereTranscribe2Nano;
         let mut chunks = PauseChunks::new(1, nano, requests, tx);
+        chunks.emulate_nano_speculation();
         let audio = utterance(&[(1_000, 40), (100, 100)], -75.0);
         chunks.observe(&audio[..1_000 * 16]);
         assert!(chunks.prepare_release(&audio[..1_000 * 16]));
@@ -1289,6 +1313,7 @@ mod tests {
         let mut nano = selection();
         nano.model = TranscriptionModelId::CohereTranscribe2Nano;
         let mut chunks = PauseChunks::new(1, nano, Arc::default(), tx);
+        chunks.emulate_nano_speculation();
         // 1.0 s speech, 200 ms mid-sentence pause, 1.0 s speech, 200 ms final pause.
         let audio = utterance(&[(1_000, 200), (1_000, 200)], -75.0);
         let mut saw_cancelled_mid_preview = false;
@@ -1552,6 +1577,116 @@ mod tests {
             pending_question: None,
         });
         assert!(take_usable(&mut cache, &finish, finish.sealed_end - 1).is_err());
+    }
+
+    fn finish_for(session: u64, sealed_end: usize) -> PauseChunkFinish {
+        PauseChunkFinish {
+            session,
+            sealed_end,
+            model: selection().model,
+            cancel: CancelToken::new(),
+            screen_terms: Vec::new(),
+        }
+    }
+
+    fn speech_chunk(session: u64, audio: Vec<f32>) -> PreEncodeChunk {
+        PreEncodeChunk {
+            session,
+            preview: false,
+            speech_prefix: None,
+            attempt: None,
+            partials: None,
+            selection: selection(),
+            cancel: CancelToken::new(),
+            in_flight: Arc::new(AtomicUsize::new(1)),
+            samples: audio,
+            screen_terms: Vec::new(),
+        }
+    }
+
+    /// Regression: a chunk the detector heard speech in that decoded to
+    /// nothing advanced coverage without keeping a transcript, so release
+    /// reused an empty prefix and dropped that clause (#3900). It must make
+    /// the cache unusable so release decodes the whole clip instead.
+    #[test]
+    fn an_empty_decode_of_a_chunk_that_holds_speech_falls_back_to_the_whole_clip() {
+        let _heard = crate::transcription::speech_detector::override_for_test(Some(true));
+        let audio = utterance(&[(4_000, 800)], -70.0);
+        let len = audio.len();
+        let mut cache = None;
+        handle_chunk(&mut cache, speech_chunk(31, audio), |_, _, _| {
+            Ok(String::new().into())
+        });
+        assert!(
+            cache.as_ref().expect("cache entry").failed,
+            "an empty decode of speech must not stand in for the chunk"
+        );
+        // A later chunk cannot revive a prefix that already lost speech.
+        handle_chunk(
+            &mut cache,
+            speech_chunk(31, utterance(&[(2_000, 0)], -70.0)),
+            |_, _, _| Ok("Later.".into()),
+        );
+        assert!(cache.as_ref().expect("cache entry").failed);
+        assert!(take_usable(&mut cache, &finish_for(31, len), len).is_err());
+    }
+
+    /// Genuine silence is not a failed chunk: a quiet piece never reaches the
+    /// decoder and still counts as covered, so it adds no whole-clip retry.
+    #[test]
+    fn an_empty_decode_of_a_quiet_piece_still_covers_it() {
+        let _silent = crate::transcription::speech_detector::override_for_test(Some(false));
+        let audio = vec![0.0_f32; 16_000];
+        let len = audio.len();
+        let mut cache = None;
+        handle_chunk(&mut cache, speech_chunk(32, audio), |_, _, _| {
+            panic!("a quiet piece must not decode")
+        });
+        let entry = cache.as_ref().expect("cache entry");
+        assert!(!entry.failed);
+        assert_eq!(entry.covered_samples, len);
+        assert!(take_usable(&mut cache, &finish_for(32, len), len).is_ok());
+    }
+
+    /// A piece the detector heard nothing in but whose level sent it to the
+    /// decoder can decode empty as room sound; that is not confirmed speech,
+    /// so it stays covered rather than forcing a whole-clip retry.
+    #[test]
+    fn an_empty_decode_of_a_level_only_piece_is_not_speech_loss() {
+        use crate::transcription::pause_segmenter::tests::noise;
+        let _silent = crate::transcription::speech_detector::override_for_test(Some(false));
+        let mut seed = 5;
+        let mut audio = noise(300, -60.0, &mut seed);
+        audio.extend(noise(250, -30.0, &mut seed));
+        audio.extend(noise(200, -60.0, &mut seed));
+        assert!(worth_decoding_alone(&audio));
+        assert!(detector_heard_nothing(&audio));
+        let len = audio.len();
+        let mut cache = None;
+        handle_chunk(&mut cache, speech_chunk(33, audio), |_, _, _| {
+            Ok(String::new().into())
+        });
+        assert!(!cache.as_ref().expect("cache entry").failed);
+        assert!(take_usable(&mut cache, &finish_for(33, len), len).is_ok());
+    }
+
+    /// A detector that is still downloading says nothing about a chunk; its
+    /// empty decode must not be read as confirmed speech loss.
+    #[test]
+    fn an_unavailable_detector_does_not_fail_an_empty_decode() {
+        use crate::transcription::pause_segmenter::tests::noise;
+        let _unavailable = crate::transcription::speech_detector::override_for_test(None);
+        let mut seed = 9;
+        let audio = noise(1_000, -60.0, &mut seed);
+        let len = audio.len();
+        let mut cache = None;
+        handle_chunk(&mut cache, speech_chunk(34, audio), |_, _, _| {
+            Ok(String::new().into())
+        });
+        let entry = cache.as_ref().expect("cache entry");
+        assert!(!entry.failed);
+        assert_eq!(entry.covered_samples, len);
+        assert!(take_usable(&mut cache, &finish_for(34, len), len).is_ok());
     }
 
     fn qdrant() -> Vec<String> {

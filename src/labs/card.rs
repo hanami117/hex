@@ -23,6 +23,7 @@ impl Feature {
             Self::UnloadIdle => "Free memory when idle",
             Self::KeepMicrophoneOpen => "Keep mic open after dictating",
             Self::KeepOnClipboard => "Keep dictation on clipboard",
+            Self::PasteDictationAudio => "Paste dictation audio",
             Self::CopyOnly => "Copy dictation only",
             Self::ReturnToApp => "Return to app",
             Self::SpokenFormatting => "Spoken formatting",
@@ -73,6 +74,7 @@ impl Feature {
             Self::MoreDictationShortcuts => "More dictation shortcuts",
             Self::PauseMenu => "Pause from menu bar",
             Self::CalendarMenu => "Upcoming meetings in menu bar",
+            Self::HideUnansweredInvites => "Hide unanswered invitations",
             Self::VoicePrompt => "Rewrite by voice",
             Self::CursorContext => "Rewrite reads nearby text",
             Self::CopyCaptureZip => "Copy a capture as one file",
@@ -134,6 +136,10 @@ impl Feature {
             Self::ShortcutPicksMode => "Each shortcut picks a mode",
             Self::HistoryActions => "History actions",
             Self::OnlyMyLanguages => "Only my languages",
+            Self::SettingsRows => "New settings layout",
+            Self::SidebarSearch => "Inline settings search in sidebar",
+            Self::ToggleStopImmediately => "Stop immediately in Toggle mode",
+            Self::MeetingExcludeDictation => "Leave dictation out of meetings",
         }
     }
 
@@ -178,6 +184,9 @@ impl Feature {
             }
             Self::KeepOnClipboard => {
                 "Leave the dictation on the clipboard after pasting instead of restoring what was there"
+            }
+            Self::PasteDictationAudio => {
+                "When you dictate into the OpenCode desktop app, Hex pastes the recording along with the words. OpenCode uses the audio when its model can listen, and the words otherwise. Hex saves the audio to History only if Keep recordings is on."
             }
             Self::CopyOnly => "Put the dictation on the clipboard instead of pasting it",
             Self::ReturnToApp => {
@@ -325,6 +334,9 @@ impl Feature {
             }
             Self::CalendarMenu => {
                 "Show your next calendar meetings in the menu bar menu. Choosing one with a call link opens it. That click doesn't start a recording."
+            }
+            Self::HideUnansweredInvites => {
+                "Leave calendar invitations you haven't replied to out of upcoming meetings, reminders, and call matching."
             }
             Self::VoicePrompt => {
                 "Say \"rewrite this\" and then what you want. Hex redoes the text with the mode's AI model."
@@ -508,6 +520,18 @@ impl Feature {
             }
             Self::OnlyMyLanguages => {
                 "On Auto, transcribe only in the languages you choose, so a short clip never comes out in a language you don't speak"
+            }
+            Self::SettingsRows => {
+                "Flat groups, plainer names and one-click controls in every settings view"
+            }
+            Self::SidebarSearch => {
+                "Type in the sidebar to search every setting. Results replace the sidebar until you clear them"
+            }
+            Self::ToggleStopImmediately => {
+                "Stop listening when you press the shortcut again. Text can appear sooner, but pressing too early can cut off your last word."
+            }
+            Self::MeetingExcludeDictation => {
+                "While a meeting records, Hex leaves your microphone out of it while you dictate. The call's audio keeps recording."
             }
         }
     }

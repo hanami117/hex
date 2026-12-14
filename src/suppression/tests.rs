@@ -17,7 +17,11 @@ unsafe extern "C" {
 fn test_tap_context(takes_escape: bool) -> (EventTapContext, mpsc::Receiver<ObservedInputEvent>) {
     let (sender, receiver) = mpsc::channel();
     let context = EventTapContext {
-        sink: Arc::new(InputSink::new(sender, PendingInputEvents::default())),
+        sink: Arc::new(InputSink::new(
+            sender,
+            PendingInputEvents::default(),
+            ListenerWake::default(),
+        )),
         activity: InputActivity::default(),
         policy: Arc::new(Mutex::new(TapPolicy::for_listener(
             false,
@@ -33,6 +37,7 @@ fn test_tap_context(takes_escape: bool) -> (EventTapContext, mpsc::Receiver<Obse
         dictation_key_tap: AtomicPtr::new(ptr::null_mut()),
         microphone_key: Mutex::new(crate::app_settings::MicrophoneKey::default()),
         shortcut_suppression: Mutex::new(ShortcutSuppression::default()),
+        function_held: AtomicBool::new(false),
     };
     (context, receiver)
 }
@@ -57,6 +62,12 @@ fn callback_input_with(
                 InputEvent::Flags(flags) => {
                     CGEventSetType(event, EVENT_FLAGS_CHANGED);
                     CGEventSetFlags(event, flags);
+                    // A modifier key made the change, as on real hardware.
+                    CGEventSetIntegerValueField(
+                        event,
+                        KEYBOARD_EVENT_KEYCODE,
+                        i64::from(FUNCTION_KEY_CODE),
+                    );
                     EVENT_FLAGS_CHANGED
                 }
                 InputEvent::Key { code, down, flags } => {
@@ -84,6 +95,64 @@ fn callback_input_with(
         }
     }
     receiver.try_iter().collect()
+}
+
+/// `kVK_Function`: the key code of the Globe key's own flags change.
+const FUNCTION_KEY_CODE: u16 = 63;
+
+/// The flags the session tap delivers for flags changes with these key codes.
+fn callback_flags(changes: &[(u16, u64)]) -> Vec<u64> {
+    let (mut context, receiver) = test_tap_context(false);
+    for &(code, flags) in changes {
+        // SAFETY: This locally owned event and context live through the callback.
+        unsafe {
+            let event = CGEventCreate(ptr::null_mut());
+            assert!(!event.is_null());
+            CGEventSetTimestamp(event, capture_time().as_nanos());
+            CGEventSetType(event, EVENT_FLAGS_CHANGED);
+            CGEventSetFlags(event, flags);
+            CGEventSetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE, i64::from(code));
+            event_callback(
+                ptr::null_mut(),
+                EVENT_FLAGS_CHANGED,
+                event,
+                (&mut context as *mut EventTapContext).cast(),
+            );
+            CFRelease(event.cast_const());
+        }
+    }
+    receiver
+        .try_iter()
+        .map(|observed| match observed.event {
+            InputEvent::Flags(flags) => flags & HOTKEY_MODIFIERS_MASK,
+            event => panic!("expected flags, got {event:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_keyless_flags_change_never_presses_or_releases_fn() {
+    // Mission Control (F3) during a trackpad gesture: macOS sends a flags
+    // change with no key and the Fn flag set (#3960).
+    assert_eq!(
+        callback_flags(&[(NO_KEY_CODE, FUNCTION_KEY_MASK), (NO_KEY_CODE, 0)]),
+        [0, 0]
+    );
+    // A real Globe press still reads as Fn, and a keyless change while it
+    // is held does not release it.
+    assert_eq!(
+        callback_flags(&[
+            (FUNCTION_KEY_CODE, FUNCTION_KEY_MASK),
+            (NO_KEY_CODE, 0),
+            (FUNCTION_KEY_CODE, 0),
+        ]),
+        [FUNCTION_KEY_MASK, FUNCTION_KEY_MASK, 0]
+    );
+    // Other modifiers on a keyless change pass through.
+    assert_eq!(
+        callback_flags(&[(NO_KEY_CODE, OPTION_KEY_MASK | FUNCTION_KEY_MASK)]),
+        [OPTION_KEY_MASK]
+    );
 }
 
 #[cfg(hex_capture)]
@@ -1002,6 +1071,50 @@ fn tap_or_hold_still_discards_a_chord_and_off_keeps_plain_toggle() {
         hotkey.process(InputEvent::Flags(NO_FLAGS), ms(2_000)),
         Some(HotkeyAction::Finish)
     );
+}
+
+#[test]
+fn stop_immediately_marks_only_toggles_stopping_press() {
+    let now = capture_time();
+    let ms = |millis| now + Duration::from_millis(millis);
+    let press = InputEvent::Flags(OPTION_KEY_MASK);
+    let release = InputEvent::Flags(NO_FLAGS);
+    for on in [false, true] {
+        let finish = if on {
+            HotkeyAction::FinishNow
+        } else {
+            HotkeyAction::Finish
+        };
+        // Toggle's second press stops without a tail while the lab is on.
+        let mut hotkey = toggle_hotkey(now, true);
+        hotkey.toggle_stop_immediately = if on { || true } else { || false };
+        assert_eq!(hotkey.process(press, ms(0)), Some(HotkeyAction::Start));
+        assert_eq!(hotkey.process(release, ms(120)), None);
+        assert!(hotkey.is_locked());
+        assert_eq!(hotkey.process(press, ms(2_000)), Some(finish), "on={on}");
+        assert_eq!(hotkey.process(release, ms(2_080)), None);
+        assert!(!hotkey.is_recording());
+        // Tap or hold's push-to-talk still finishes on release with its tail.
+        assert_eq!(hotkey.process(press, ms(4_000)), Some(HotkeyAction::Start));
+        assert_eq!(
+            hotkey.process(release, ms(6_000)),
+            Some(HotkeyAction::Finish),
+            "on={on}"
+        );
+        // Hold mode's double-tap lock keeps its tail too.
+        let mut hotkey = test_hotkey(false, now);
+        hotkey.toggle_stop_immediately = if on { || true } else { || false };
+        assert_eq!(hotkey.process(press, ms(0)), Some(HotkeyAction::Start));
+        assert_eq!(hotkey.process(release, ms(80)), Some(HotkeyAction::Finish));
+        assert_eq!(hotkey.process(press, ms(150)), Some(HotkeyAction::Start));
+        assert_eq!(hotkey.process(release, ms(230)), None);
+        assert!(hotkey.is_locked());
+        assert_eq!(
+            hotkey.process(press, ms(1_000)),
+            Some(HotkeyAction::Finish),
+            "on={on}"
+        );
+    }
 }
 
 fn key_binding(code: u16) -> RuntimeHotkey {

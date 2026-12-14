@@ -111,15 +111,26 @@ fn queued_audio_is_written_owner_only_and_json_is_durable_on_flush() {
     let (pause, hook) = Pause::new();
     store.deferred.recording_hook = Some(hook);
     let history = History::new(store);
-    let started = Instant::now();
-    let id = history.record(draft("audio", true)).unwrap().unwrap();
-    assert!(started.elapsed() < Duration::from_millis(50));
-    pause.wait();
+    // Start the timeout once the writer is blocked. Initial store refresh
+    // and thread scheduling can take longer than 50 ms under load.
+    let recorder = history.clone();
+    let (sent, result) = mpsc::channel();
+    let task = std::thread::spawn(move || {
+        let id = recorder.record(draft("audio", true)).unwrap().unwrap();
+        sent.send(id).unwrap();
+    });
+    // Release the worker before dropping History even on assertion failure.
+    let blocked_writer = pause;
+    blocked_writer.wait();
+    let id = result
+        .recv_timeout(Duration::from_millis(50))
+        .expect("record waited for audio I/O");
+    task.join().unwrap();
     let wav = recordings::path(&recordings::directory(&path), id);
     assert!(!wav.exists());
     assert!(history.saved_recording(id).is_none());
     assert!(history.recording_path(id).is_none());
-    drop(pause);
+    drop(blocked_writer);
     history.flush();
 
     let reader = hound::WavReader::open(&wav).unwrap();
