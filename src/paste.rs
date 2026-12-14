@@ -22,14 +22,14 @@ mod macos;
 #[cfg(all(target_os = "macos", hex_capture, test))]
 use macos::ClipboardFlavor;
 #[cfg(all(target_os = "macos", hex_capture))]
-use macos::{
-    CLIPBOARD_MANAGER_MARKERS, ClipboardRestore, ClipboardSnapshot, capture_clipboard,
-    restore_clipboard, write_items,
+use macos::{CLIPBOARD_MANAGER_MARKERS, ClipboardRestore, write_items};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{
+    ClipboardSnapshot, capture_clipboard, note_paste, paste_generation, restore_clipboard,
+    with_smart_spacing, write_clipboard_text,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{PasteMode, Paster};
-#[cfg(target_os = "macos")]
-pub(crate) use macos::{note_paste, paste_generation};
 
 /// Whether a paste must be refused because macOS 27.3 split posting key events
 /// out of Accessibility and this process has not been granted it. Below 27.3

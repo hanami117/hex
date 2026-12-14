@@ -38,6 +38,8 @@ pub(crate) mod preparation;
 pub(crate) mod prompt_echo;
 pub(crate) mod readiness;
 pub(crate) mod service;
+#[cfg(target_os = "macos")]
+pub(crate) mod shortcut_to_paste;
 pub(crate) mod speech_detector;
 pub(crate) mod stream;
 pub(crate) mod stream_tuning;

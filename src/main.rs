@@ -424,6 +424,27 @@ fn main() -> Result<()> {
             };
             transcription::benchmark::run(&manifest, warmups, runs, backend, bias)
         }
+        Command::BenchmarkShortcutToPaste {
+            lead_ms,
+            start_before_speech_ms,
+            speech_start_ms,
+            speech_end_ms,
+            gap_ms,
+            warmups,
+            runs,
+            preload,
+            release_mic_idle,
+        } => transcription::shortcut_to_paste::run(transcription::shortcut_to_paste::Config {
+            lead_ms,
+            start_before_speech_ms,
+            speech_start_ms,
+            speech_end_ms,
+            gap_ms,
+            warmups,
+            runs,
+            preload,
+            release_mic_idle,
+        }),
     }
 }
 

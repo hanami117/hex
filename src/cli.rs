@@ -86,6 +86,38 @@ pub(super) enum Command {
         #[arg(long)]
         bias: bool,
     },
+    /// Measure real tap-to-start, tap-to-stop shortcut-to-visible-paste latency
+    /// into an isolated off-screen macOS NSTextView using HEX_AUDIO_FIXTURE.
+    #[command(hide = true)]
+    BenchmarkShortcutToPaste {
+        /// Leading silence in HEX_AUDIO_FIXTURE before speech onset (ms).
+        #[arg(long, default_value_t = 600)]
+        lead_ms: u64,
+        /// Start shortcut lead time before speech onset (ms).
+        #[arg(long, default_value_t = 50)]
+        start_before_speech_ms: u64,
+        /// Speech onset within original WAV (ms).
+        #[arg(long, default_value_t = 0)]
+        speech_start_ms: u64,
+        /// Speech end within original WAV (ms).
+        #[arg(long)]
+        speech_end_ms: u64,
+        /// Pause between speech end and stop shortcut tap (ms).
+        #[arg(long, default_value_t = 200)]
+        gap_ms: u64,
+        /// Warmup trials discarded before measured trials (0 for cold).
+        #[arg(long, default_value_t = 1)]
+        warmups: usize,
+        /// Measured trials.
+        #[arg(long, default_value_t = 5)]
+        runs: usize,
+        /// Wait for background model + cleanup preload before trial 1 (false = cold process).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        preload: bool,
+        /// Also release the microphone while idle (cold mic start).
+        #[arg(long, default_value_t = false)]
+        release_mic_idle: bool,
+    },
 }
 
 #[cfg(target_os = "macos")]
