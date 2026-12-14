@@ -1407,6 +1407,11 @@ impl Parakeet {
         self.selection.as_ref().map(|selection| selection.model)
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn transcribe_file_batch(&mut self, pieces: &[&[f32]]) -> Result<String> {
+        self.session.transcribe_file_batch(pieces, &self.options)
+    }
+
     /// Low-level GGUF entry point over prepared audio. `Transcriber` owns the
     /// whole-clip padding; chunks only apply the minimum duration, never
     /// another model-specific trailing context.

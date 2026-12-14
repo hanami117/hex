@@ -3,11 +3,8 @@
 //! command starts and stops ([`super::embedded`]). Nothing is pasted, saved
 //! to History, or processed, and this process never loads a model.
 //!
-//! A file of any length is read in pieces of at most 30 s
-//! ([`crate::transcription::pieces`]) and their text is joined with one space:
-//! a piece that short can run on the running Hex's dictation engine's loaded
-//! copy when it holds the model, instead of its service loading a second one,
-//! and Hex keeps one piece rather than the whole file in memory.
+//! Files are split at quiet points at most 30 s apart. Nano can send a
+//! bounded group of pieces in one request for parallel decoding on Apple silicon.
 
 use std::path::Path;
 use std::time::Duration;
@@ -82,10 +79,12 @@ fn prepare_job(
     model: Option<String>,
     language: Option<String>,
 ) -> std::result::Result<(Pieces, TranscriptionSelection), ControlReply> {
-    let mut pieces = Pieces::open(file).map_err(|error| refused(file, error))?;
-    pieces.validate().map_err(|error| refused(file, error))?;
+    let pieces = Pieces::open(file).map_err(|error| refused(file, error))?;
     let model = model.unwrap_or_else(|| settings.transcription.model.as_str().to_owned());
     let selection = model_selection(settings, &model, language.as_deref())?;
+    let pieces = pieces
+        .prepare_upload(&selection)
+        .map_err(|error| refused(file, error))?;
     Ok((pieces, selection))
 }
 
@@ -146,11 +145,7 @@ fn minute_second(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60)
 }
 
-/// Each piece goes to the endpoint in turn with the model the request names.
-/// A piece of at most 30 s runs on the running Hex's dictation engine's
-/// loaded copy when it holds that model, so no second copy loads and
-/// dictation can run between pieces. A model that isn't downloaded is
-/// offered once at a terminal, then the same piece is sent again.
+/// A missing model is offered once at a terminal before retrying the request.
 fn run_pieces(
     endpoint: &Endpoint,
     file: &Path,
@@ -173,16 +168,11 @@ fn run_pieces(
     let mut prepared = false;
     loop {
         show_progress(&name, pieces);
-        let samples = match pieces.next() {
-            Ok(Some(samples)) => samples,
+        let wav = match pieces.next_upload(selection) {
+            Ok(Some(wav)) => wav,
             Ok(None) => break,
             Err(error) => return refused(file, error),
         };
-        let wav = match crate::transcription::pieces::wav_bytes(&samples) {
-            Ok(wav) => wav,
-            Err(error) => return refused(file, error),
-        };
-        drop(samples);
         let text = loop {
             match endpoint.post(&path, "audio/wav", &wav, TIMEOUT, MAX_RESPONSE) {
                 Ok((200, body)) => match transcript(&body) {

@@ -32,10 +32,22 @@ const SHARED_RETRY: Duration = Duration::from_millis(50);
 /// How long host audio waits out a dictation, such as a locked one, before
 /// using a copy of the service's own.
 const SHARED_WAIT: Duration = Duration::from_secs(20);
-/// Longer host audio would hold a dictation released during it behind it on
-/// the shared engine, so it runs on a copy of the service's own. `hex
-/// transcribe` sends a long file in pieces of this length.
+/// Maximum length of one shared piece. Nano can also yield a batch of these.
 pub(crate) const SHARED_MAX_SAMPLES: usize = 30 * 16_000;
+
+/// At most 46 MB of float PCM, below the 64 MiB request limit. Only
+/// fixed-language, untimed Nano on Apple silicon has the batched Metal path.
+pub(crate) fn file_batch_size(selection: &TranscriptionSelection) -> usize {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && selection.model
+            == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano
+        && selection.language == "en"
+    {
+        24
+    } else {
+        1
+    }
+}
 
 pub struct TranscriptionService {
     commands: Option<SyncSender<Command>>,
@@ -276,6 +288,9 @@ impl AudioClip {
             WavFormat::I8 => decode_mono::<_, i8, _>(&mut reader, channels, frames, |sample| {
                 f32::from(sample) / 128.0
             })?,
+            WavFormat::I16 if channels <= 2 && spec.bits_per_sample == 16 && frames >= 16_000 => {
+                decode_pcm16(reader.into_inner(), frames, channels)?
+            }
             WavFormat::I16 => decode_mono::<_, i16, _>(&mut reader, channels, frames, |sample| {
                 f32::from(sample) / int_scale
             })?,
@@ -284,8 +299,12 @@ impl AudioClip {
             })?,
         };
         let duration_ms = mono.len() as u64 * 1_000 / u64::from(spec.sample_rate);
-        let samples = crate::dictation::try_resample_for_parakeet(&mono, spec.sample_rate)
-            .map_err(|_| AudioError::Unsupported)?;
+        let samples = if spec.sample_rate == 16_000 {
+            mono
+        } else {
+            crate::dictation::try_resample_for_parakeet(&mono, spec.sample_rate)
+                .map_err(|_| AudioError::Unsupported)?
+        };
         if samples.len() > MAX_NORMALIZED_SAMPLES {
             return Err(AudioError::ResourceExhausted);
         }
@@ -294,6 +313,61 @@ impl AudioClip {
             duration_ms,
         })
     }
+}
+
+/// Hound has validated the header and left the cursor at the first sample.
+/// Read in blocks so the compiler can convert several samples at a time.
+fn decode_pcm16(
+    mut reader: impl Read + Seek,
+    frames: usize,
+    channels: usize,
+) -> Result<Vec<f32>, AudioError> {
+    let frame_bytes = 2 * channels;
+    // A 16-bit signal can have a wider container in an extensible WAV.
+    // Reject it just as Hound's i16 sample reader does.
+    let mut length = [0; 4];
+    reader
+        .seek(std::io::SeekFrom::Current(-4))
+        .and_then(|_| reader.read_exact(&mut length))
+        .map_err(|_| AudioError::Invalid)?;
+    if u32::from_le_bytes(length) as usize != frames * frame_bytes {
+        return Err(AudioError::Invalid);
+    }
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(frames)
+        .map_err(|_| AudioError::ResourceExhausted)?;
+    let mut bytes = [0; 16 * 1024];
+    while samples.len() < frames {
+        let count = ((frames - samples.len()) * frame_bytes).min(bytes.len());
+        reader
+            .read_exact(&mut bytes[..count])
+            .map_err(|_| AudioError::Invalid)?;
+        if channels == 1 {
+            samples.extend(
+                bytes[..count]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32768.0),
+            );
+        } else {
+            // Two i16 samples sum exactly in f32. Scaling by 2^-16
+            // combines normalization and averaging without rounding.
+            samples.extend(
+                bytes[..count]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&[a, b, c, d]| {
+                        let left = f32::from(i16::from_le_bytes([a, b]));
+                        let right = f32::from(i16::from_le_bytes([c, d]));
+                        (left + right) / 65536.0
+                    }),
+            );
+        }
+    }
+    Ok(samples)
 }
 
 fn decode_mono<R, S, F>(
@@ -311,6 +385,18 @@ where
     mono.try_reserve_exact(frames)
         .map_err(|_| AudioError::ResourceExhausted)?;
     let mut samples = reader.samples::<S>();
+    if channels == 1 {
+        for sample in samples {
+            let sample = convert(sample.map_err(|_| AudioError::Invalid)?);
+            if !sample.is_finite() {
+                return Err(AudioError::Invalid);
+            }
+            mono.push(sample);
+        }
+        return (mono.len() == frames)
+            .then_some(mono)
+            .ok_or(AudioError::Invalid);
+    }
     for _ in 0..frames {
         let mut sum = 0.0_f64;
         for _ in 0..channels {
@@ -466,20 +552,46 @@ fn with_shared_model<R: Send + 'static>(
             continue;
         }
         let selection = selection.clone();
-        let canceled = canceled.clone();
+        let stopped = canceled.clone();
         let work = work.clone();
-        let ran = engine.background(move |model| {
+        let cancel = transcribe_cpp::CancelToken::new();
+        let token = cancel.clone();
+        let Ok(pending) = engine.background_pending(move |model| {
             if dictation_busy() {
                 return Shared::Busy;
             }
-            if canceled.load(Ordering::Acquire) {
+            if stopped.load(Ordering::Acquire) {
                 return Shared::Canceled;
             }
             match held(model, &selection) {
-                Some(transcriber) => Shared::Ran(work(transcriber)),
+                Some(transcriber) => {
+                    crate::transcription::gguf_session::with_job_cancel(&token, || {
+                        Shared::Ran(work(transcriber))
+                    })
+                }
                 None => Shared::Other,
             }
-        });
+        }) else {
+            return Ok(None);
+        };
+        // Yield a file batch if dictation starts during inference. Wait for the
+        // model to stop before resubmitting, and discard any partial transcript.
+        let ran = loop {
+            match pending.recv_timeout(SHARED_RETRY) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if canceled.load(Ordering::Acquire)
+                        || (wait != Duration::ZERO && dictation_busy())
+                    {
+                        cancel.cancel();
+                    }
+                }
+                result => break result,
+            }
+        };
+        if cancel.is_cancelled() {
+            continue;
+        }
+
         match ran {
             Ok(Some(Shared::Ran(result))) => return Ok(Some(result)),
             Ok(Some(Shared::Canceled)) => return Err(TranscriptionServiceError::Cancelled),
@@ -502,6 +614,13 @@ fn transcribe(
 ) -> std::result::Result<Transcript, TranscriptionServiceError> {
     check_canceled(canceled)?;
     let mut samples = clip.samples;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if timings == TimestampLevel::None
+        && samples.len() > SHARED_MAX_SAMPLES
+        && file_batch_size(selection) > 1
+    {
+        return transcribe_batch(active, selection, samples, canceled);
+    }
     if heard_nothing(selection, &samples, timings) {
         return Ok(Transcript::default());
     }
@@ -533,6 +652,68 @@ fn transcribe(
     let transcript = transcript?;
     check_canceled(canceled)?;
     Ok(transcript)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn transcribe_batch(
+    active: &mut WarmTranscriber,
+    selection: &TranscriptionSelection,
+    mut samples: Vec<f32>,
+    canceled: &Arc<AtomicBool>,
+) -> std::result::Result<Transcript, TranscriptionServiceError> {
+    use crate::transcription::{gguf_session::chunk_ranges, speech_detector};
+    let detector = crate::transcription::models::speech_detector_installed();
+    let mut pieces = Vec::new();
+    for range in chunk_ranges(&samples, SHARED_MAX_SAMPLES) {
+        check_canceled(canceled)?;
+        let piece = &samples[range.clone()];
+        if speech_detector::file_piece_has_speech(piece, detector) {
+            pieces.push(range);
+        }
+    }
+    // Only the final piece can be shorter than the model minimum. Pad it
+    // once, then borrow every input directly from the decoded recording.
+    if let Some(last) = pieces.last_mut()
+        && last.end == samples.len()
+        && last.len() < crate::dictation::minimum_parakeet_samples()
+    {
+        last.end = last.start + crate::dictation::minimum_parakeet_samples();
+        samples.resize(last.end, 0.0);
+    }
+    let samples = Arc::new(samples);
+    let mut texts = Vec::new();
+    for batch in pieces.chunks(file_batch_size(selection)) {
+        let samples = samples.clone();
+        let ranges = batch.to_vec();
+        let run = move |model: &mut HeldModel| {
+            let HeldModel::Gguf(model) = model else {
+                return Err(TranscriptionServiceError::Inference(
+                    "expected Nano model".into(),
+                ));
+            };
+            let inputs: Vec<_> = ranges.into_iter().map(|range| &samples[range]).collect();
+            model
+                .transcribe_file_batch(&inputs)
+                .map_err(|error| TranscriptionServiceError::Inference(error.to_string()))
+        };
+        // Never load a second copy for a file batch during a long dictation.
+        // The job's deadline and cancellation still apply while it waits.
+        let text = match with_shared_model(selection, canceled, Duration::MAX, run.clone())? {
+            Some(result) => {
+                *active = WarmTranscriber::default();
+                result?
+            }
+            None => run(load(active, selection)?)?,
+        };
+        check_canceled(canceled)?;
+        if !text.is_empty() {
+            texts.push(text);
+        }
+    }
+    Ok(Transcript {
+        text: texts.join(" "),
+        ..Default::default()
+    })
 }
 
 /// Whether a GGUF clip holds only silence, as a long GGUF clip's silent

@@ -72,7 +72,7 @@ pub(crate) fn detect_speech(samples: &[f32]) -> SpeechDetection {
     }
     #[cfg(not(test))]
     {
-        let Some(segments) = heard(samples) else {
+        let Some(segments) = heard(samples, MIN_SPEECH_MS) else {
             return SpeechDetection::Unavailable;
         };
         bounds(
@@ -141,7 +141,7 @@ pub(crate) fn contains_speech(samples: &[f32]) -> Option<bool> {
     }
     #[cfg(not(test))]
     {
-        heard(samples).map(|segments| !segments.is_empty())
+        heard(samples, MIN_SPEECH_MS).map(|segments| !segments.is_empty())
     }
 }
 
@@ -156,6 +156,35 @@ fn digital_silence(samples: &[f32]) -> bool {
     samples
         .iter()
         .all(|sample| sample.abs() < DIGITAL_SILENCE_PEAK)
+}
+
+/// Skip digital silence before probing for speech in a file piece. A
+/// positive probe is sufficient, but only the full detector pass can
+/// reject a non-silent piece. The audio sent to the model is unchanged.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn file_piece_has_speech(samples: &[f32], detector_installed: bool) -> bool {
+    let Some(start) = samples.iter().position(|x| x.abs() >= DIGITAL_SILENCE_PEAK) else {
+        return false;
+    };
+    if !detector_installed {
+        return true;
+    }
+    let probe = &samples[start..samples.len().min(start + 16_000)];
+    if probe.len() < samples.len() && contains_speech(probe) == Some(true) {
+        return true;
+    }
+    // A pause at the cut often runs just past the first probe. Use a
+    // frame-aligned prefix of the full pass so Silero sees the same context.
+    // Require enough speech to survive the 100 ms silence hangover plus
+    // one 32 ms frame if the segment is still open at the boundary.
+    #[cfg(not(test))]
+    if samples.len() > 64 * 512
+        && heard(&samples[..64 * 512], MIN_SPEECH_MS + 160)
+            .is_some_and(|segments| !segments.is_empty())
+    {
+        return true;
+    }
+    contains_speech(samples) != Some(false)
 }
 
 /// Whether `samples` surely hold no speech: digital silence, or the detector
@@ -182,7 +211,7 @@ pub(crate) fn installed_speech(samples: &[f32]) -> bool {
         *state = State::Loaded(session);
     }
     match &mut *state {
-        State::Loaded(s) => segments(s, samples).is_ok_and(|v| !v.is_empty()),
+        State::Loaded(s) => segments(s, samples, MIN_SPEECH_MS).is_ok_and(|v| !v.is_empty()),
         _ => false,
     }
 }
@@ -198,7 +227,7 @@ pub(crate) fn speech_bounds(samples: &[f32]) -> Option<Range<usize>> {
     }
     #[cfg(not(test))]
     {
-        let segments = heard(samples)?;
+        let segments = heard(samples, MIN_SPEECH_MS)?;
         bounds(
             segments
                 .iter()
@@ -236,10 +265,10 @@ pub(crate) fn edge_bounds(len: usize, bounds: Range<usize>, margin: usize) -> Ra
 
 /// The detector's segments, or `None` when it is unavailable or failed.
 #[cfg(not(test))]
-fn heard(samples: &[f32]) -> Option<Vec<VadSegment>> {
+fn heard(samples: &[f32], minimum_ms: i32) -> Option<Vec<VadSegment>> {
     let mut state = lock_state();
     let session = loaded_session(&mut state)?;
-    match segments(session, samples) {
+    match segments(session, samples, minimum_ms) {
         Ok(segments) => Some(segments),
         Err(error) => {
             if !RUN_FAILURE_LOGGED.swap(true, Ordering::Relaxed) {
@@ -338,13 +367,13 @@ fn load(path: &Path) -> Result<VadSession> {
 /// detector.
 #[cfg(test)]
 fn detect(session: &mut VadSession, samples: &[f32]) -> Result<bool> {
-    Ok(!segments(session, samples)?.is_empty())
+    Ok(!segments(session, samples, MIN_SPEECH_MS)?.is_empty())
 }
 
-fn segments(session: &mut VadSession, samples: &[f32]) -> Result<Vec<VadSegment>> {
+fn segments(session: &mut VadSession, samples: &[f32], minimum_ms: i32) -> Result<Vec<VadSegment>> {
     let options = VadOptions {
         threshold: THRESHOLD,
-        min_speech_ms: MIN_SPEECH_MS,
+        min_speech_ms: minimum_ms,
         ..VadOptions::default()
     };
     Ok(session.run(samples, &options)?.segments)

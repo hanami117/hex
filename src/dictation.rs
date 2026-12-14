@@ -651,13 +651,12 @@ fn loudest_window_dbfs(samples: &[f32]) -> f32 {
     window_levels_dbfs(samples).fold(SILENCE_LEVEL_FLOOR_DBFS, f32::max)
 }
 
+pub(crate) fn minimum_parakeet_samples() -> usize {
+    samples_for(MINIMUM_PARAKEET_DURATION, PARAKEET_SAMPLE_RATE)
+}
+
 pub(crate) fn pad_for_parakeet(samples: &mut Vec<f32>) {
-    samples.resize(
-        samples
-            .len()
-            .max(samples_for(MINIMUM_PARAKEET_DURATION, PARAKEET_SAMPLE_RATE)),
-        0.0,
-    );
+    samples.resize(samples.len().max(minimum_parakeet_samples()), 0.0);
 }
 
 pub fn resample_for_parakeet(samples: &[f32], source_rate: u32) -> Vec<f32> {
