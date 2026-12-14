@@ -40,7 +40,7 @@ enum Link {
 #[derive(Clone)]
 struct Entry {
     link: Link,
-    title: &'static str,
+    title: Cow<'static, str>,
     /// The title's English source, matched in every interface language.
     english: &'static str,
     /// English words people may search for instead, former titles included.
@@ -57,7 +57,7 @@ impl From<labs::SearchEntry> for Entry {
     fn from(lab: labs::SearchEntry) -> Self {
         Self {
             link: Link::Lab(lab.lab),
-            title: lab.title,
+            title: lab.title.into(),
             english: lab.english,
             keywords: lab.english_about,
             about: lab.about,

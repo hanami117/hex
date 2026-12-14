@@ -76,7 +76,7 @@ pub(super) fn control(ui: &Ui, p: Paint) -> Option<El> {
         .build_push(p.k)
         .key("sidebar-update");
     let Some(hold) = hold else {
-        return Some(button);
+        return Some(button.mt(8.0));
     };
     let reason = hold.reason();
     Some(

@@ -30,6 +30,8 @@ const GROUPS: &[(&str, &[&str])] = &[
             "second-dictation-shortcut",
             "model-switch",
             "extra-shortcut",
+            "extra-dictation-",
+            "add-extra-dictation",
             "more-dictation-shortcut",
             "terminal-paste-shortcut",
             "annotate-shortcut",

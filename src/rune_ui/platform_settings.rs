@@ -620,7 +620,7 @@ pub(super) fn meetings_settings(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<E
         // Labs › Meeting shortcut: start or stop recording a meeting with a
         // keyboard shortcut.
         if Feature::MeetingShortcut.on(&ui.settings) && ui.records_shortcuts() {
-            rows.extend(super::general::shortcut_rows(
+            recording.extend(super::general::shortcut_rows(
                 ui,
                 p,
                 "meeting-shortcut",

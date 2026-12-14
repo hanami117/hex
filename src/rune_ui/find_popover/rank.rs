@@ -42,7 +42,7 @@ pub(super) fn hit(entry: &Entry, query: &str) -> Option<Hit> {
         return one_letter(entry, q, fold, english);
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    let first = fold.find(entry.title, q).into_iter().next();
+    let first = fold.find(&entry.title, q).into_iter().next();
     if let Some(range) = first {
         return Some(if range.start == 0 && range.end == entry.title.len() {
             Hit::Title
@@ -52,7 +52,7 @@ pub(super) fn hit(entry: &Entry, query: &str) -> Option<Hit> {
             Hit::InTitle
         });
     }
-    let in_title = |w: &str| fold.contains(entry.title, w);
+    let in_title = |w: &str| fold.contains(&entry.title, w);
     if words.len() > 1 && words.iter().all(|w| in_title(w)) {
         return Some(Hit::TitleWords);
     }
@@ -87,7 +87,7 @@ fn is_one_letter(q: &str) -> bool {
 }
 
 fn is_cjk(c: char) -> bool {
-    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}')
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ee5f}' | '\u{2f800}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}')
 }
 
 /// The first match of `letter` in `text` that starts a word. An
@@ -111,7 +111,7 @@ fn one_letter(
     fold: rune_kit::search::Fold,
     english: rune_kit::search::Fold,
 ) -> Option<Hit> {
-    match starts_a_word(fold, entry.title, letter) {
+    match starts_a_word(fold, &entry.title, letter) {
         Some(range) if range.start == 0 && range.end == entry.title.len() => Some(Hit::Title),
         Some(range) if range.start == 0 => Some(Hit::TitleStart),
         Some(_) => Some(Hit::InTitle),
@@ -163,7 +163,7 @@ mod tests {
     fn entry(title: &'static str, about: &'static str, section: &'static str) -> Entry {
         Entry {
             link: Link::Setting(Pane::General, "entry"),
-            title,
+            title: title.into(),
             english: "",
             keywords: "",
             about: std::borrow::Cow::Borrowed(about),
@@ -172,8 +172,11 @@ mod tests {
         }
     }
 
-    fn titles(entries: Vec<Entry>, query: &str) -> Vec<&'static str> {
-        rank(&entries, query).into_iter().map(|e| e.title).collect()
+    fn titles(entries: Vec<Entry>, query: &str) -> Vec<String> {
+        rank(&entries, query)
+            .into_iter()
+            .map(|e| e.title.to_string())
+            .collect()
     }
 
     #[test]
@@ -232,6 +235,7 @@ mod tests {
 
     #[test]
     fn one_letter_finds_the_words_it_starts() {
+        assert_eq!(titles(vec![entry("界𠀀", "", "")], "𠀀"), vec!["界𠀀"]);
         let entries = vec![
             entry("Language", "Spoken language", "General"),
             entry("Sounds", "Plays a tone", "Application"),

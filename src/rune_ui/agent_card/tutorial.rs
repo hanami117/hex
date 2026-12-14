@@ -485,7 +485,7 @@ fn pill_label(prompt: Prompt) -> &'static str {
 const fn commands(prompt: Prompt) -> &'static [&'static str] {
     match prompt {
         Prompt::Teach => &["hex status --json", "hex settings list --json"],
-        Prompt::Vocabulary => &["hex history --since 7d", "hex vocabulary add"],
+        Prompt::Vocabulary => &["hex history --since 7d --json", "hex vocabulary add"],
         Prompt::Meeting => &["hex meetings show latest"],
     }
 }

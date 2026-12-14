@@ -82,7 +82,7 @@ impl Prompt {
                 tr("Copies agent instructions with anoma.ly/hex/skill.md"),
                 false,
             ),
-            Self::Vocabulary => ("hex history --since 7d · hex vocabulary add", true),
+            Self::Vocabulary => ("hex history --since 7d --json · hex vocabulary add", true),
             Self::Meeting => ("hex meetings show latest", true),
         }
     }

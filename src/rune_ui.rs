@@ -1161,6 +1161,8 @@ impl Ui {
         self.history.clear_armed = false;
         self.history.delete_armed = None;
         self.history.selection.delete_armed = false;
+        self.meetings.renaming = None;
+        self.meetings.tagging = None;
         self.meetings.delete_armed = None;
         self.meetings.selection.delete_armed = false;
         self.modes.delete_armed = None;

@@ -1,7 +1,7 @@
 //! Labs › Inline settings search in sidebar: the find field sits at the top of the
 //! sidebar, and its results take the navigation's place, grouped by sidebar
 //! item, until the field is cleared. A result opens its row and the results
-//! stay, so the next one is a click away. ⌘K (Ctrl+K) focuses the field.
+//! stay, so the next one is a click away. ⌘F (Ctrl+F) focuses the field.
 use super::*;
 use crate::labs::Feature;
 use crate::rune_ui::sidebar::SIDEBAR_PAD;
@@ -13,7 +13,7 @@ pub(in crate::rune_ui) struct SidebarFind {
     /// The highlighted result's place, for the query the arrows moved it in.
     highlight: Option<(String, usize)>,
     /// The result opened last, marked while the results show.
-    pub(super) picked: Option<(Link, &'static str)>,
+    pub(super) picked: Option<(Link, Cow<'static, str>)>,
 }
 
 /// Labs show at most this many before "Show all N labs".
@@ -191,7 +191,7 @@ fn activate(ui: &mut Ui, tx: &mut Tx, index: usize) {
     ui.find.sidebar.highlight = Some((typed.clone(), index));
     match flat(shown(ui)).get(index) {
         Some(Row::Hit(entry)) => {
-            let (link, title) = (entry.link, entry.title);
+            let (link, title) = (entry.link, entry.title.clone());
             if reveal(ui, tx, link) {
                 ui.find.sidebar.picked = Some((link, title));
             }
@@ -388,15 +388,20 @@ fn result_row(p: Paint, lit: bool, picked: bool) -> El {
 }
 
 fn hit_row(ui: &Ui, p: Paint, entry: &Entry, typed: &str, lit: bool) -> El {
-    let picked = ui.find.sidebar.picked == Some((entry.link, entry.title));
+    let picked = ui
+        .find
+        .sidebar
+        .picked
+        .as_ref()
+        .is_some_and(|(link, title)| *link == entry.link && *title == entry.title);
     let detail = entry.detail();
-    let spans = rank::highlights(entry.title, typed)
+    let spans = rank::highlights(&entry.title, typed)
         .into_iter()
         .map(|range| rune::Span::new(range.start, range.end).color(p.accent()))
         .collect::<Vec<_>>();
     let label = match detail {
         Some(detail) => format!("{}, {}", entry.title, detail),
-        None => entry.title.to_owned(),
+        None => entry.title.to_string(),
     };
     result_row(p, lit, picked).label(label).child(
         col()
@@ -406,7 +411,7 @@ fn hit_row(ui: &Ui, p: Paint, entry: &Entry, typed: &str, lit: bool) -> El {
             .min_w(0.0)
             .gap(1.0)
             .child(
-                text(entry.title)
+                text(entry.title.clone())
                     .key("label")
                     .font(p.item_title(picked))
                     .color(p.text())

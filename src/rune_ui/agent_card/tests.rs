@@ -151,7 +151,7 @@ fn the_card_is_second_on_general_and_on_screen_when_the_window_opens() {
         "Find misheard words in my history and add them to Vocabulary",
         "Summarize my last meeting",
         "Copies agent instructions with anoma.ly/hex/skill.md",
-        "hex history --since 7d · hex vocabulary add",
+        "hex history --since 7d --json · hex vocabulary add",
         "hex meetings show latest",
     ] {
         assert!(shows(&rt, title), "{title}");
@@ -197,7 +197,7 @@ fn the_hex_skill_documents_every_command_a_prompt_names() {
     for command in [
         "hex status --json",
         "hex settings list --json",
-        "hex history --since 7d",
+        "hex history --since 7d --json",
         "hex vocabulary add",
         "hex vocabulary list",
         "hex vocabulary remove",

@@ -38,6 +38,14 @@ mod shortcuts;
 #[cfg(target_os = "macos")]
 mod extra_shortcuts;
 
+#[cfg(target_os = "macos")]
+pub(super) const EXTRA_SHORTCUT_KEYS: [&str; crate::app_settings::MAX_EXTRA_DICTATION_SHORTCUTS] = [
+    "extra-dictation-0",
+    "extra-dictation-1",
+    "extra-dictation-2",
+    "extra-dictation-3",
+];
+
 pub(super) use self::page::{pane, shows_keep_audio};
 pub(super) use self::page_v2::{rows_v2, search_copy, search_group, v2_copy};
 pub(super) use self::shortcuts::shortcut_rows;

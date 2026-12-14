@@ -173,14 +173,17 @@ fn result_row(p: Paint, hit: &Entry, typed: &str, lit: bool, at: usize) -> El {
         Link::Setting(pane, ..) | Link::Pane(pane) => pane.icon(),
     };
     let detail = hit.detail();
-    let spans = rank::highlights(hit.title, typed)
+    let spans = rank::highlights(&hit.title, typed)
         .into_iter()
         .map(|range| rune::Span::new(range.start, range.end).color(p.accent()))
         .collect::<Vec<_>>();
     let row = row()
         .key(row_key(at))
         .role("option")
-        .label(format!("{}, {}", hit.title, hit.path()))
+        .label(match hit.off {
+            Some(note) => format!("{}, {}, {note}", hit.title, hit.path()),
+            None => format!("{}, {}", hit.title, hit.path()),
+        })
         .checked(lit)
         .w_full()
         .min_h(ROW_H)
@@ -200,7 +203,7 @@ fn result_row(p: Paint, hit: &Entry, typed: &str, lit: bool, at: usize) -> El {
                 .a11y_hidden(),
         )
         .child(
-            text(hit.title)
+            text(hit.title.clone())
                 .key("label")
                 .font(p.row_title())
                 .color(p.text())

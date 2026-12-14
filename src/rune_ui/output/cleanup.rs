@@ -65,6 +65,7 @@ pub(super) fn clean_up_what_i_say(ui: &Ui, p: Paint) -> El {
         .key("switch")
         .focusable(false)
         .a11y_hidden();
+    let has_icon = p.icons && p.icon_rows.is_none_or(|keeps| keeps("clean-up-what-i-say"));
     let blocked = icon_row(
         p,
         "clean-up-what-i-say",
@@ -80,7 +81,7 @@ pub(super) fn clean_up_what_i_say(ui: &Ui, p: Paint) -> El {
     section(p, "clean-up-output", tr("Cleanup"), vec![blocked]).child(
         row()
             .key("clean-up-blocked")
-            .pl(METRICS.row_px + METRICS.icon_lead)
+            .pl(METRICS.row_px + if has_icon { METRICS.icon_lead } else { 0.0 })
             .pr(METRICS.row_px)
             .child(
                 text(reason)

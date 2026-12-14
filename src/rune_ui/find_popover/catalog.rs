@@ -36,7 +36,7 @@ impl Catalog {
         };
         self.all.push(Entry {
             link: Link::Setting(pane, key),
-            title: title.shown,
+            title: title.shown.into(),
             english: title.english,
             keywords: "",
             about: Cow::Borrowed(""),
@@ -49,7 +49,7 @@ impl Catalog {
     fn pane(&mut self, pane: Pane, keywords: &'static str) {
         self.all.push(Entry {
             link: Link::Pane(pane),
-            title: pane.title(),
+            title: pane.title().into(),
             english: pane.english(),
             keywords,
             about: Cow::Borrowed(""),
@@ -111,9 +111,11 @@ pub(super) fn entries(ui: &Ui) -> Vec<Entry> {
             if entry.off.is_some() {
                 continue;
             }
-            if let Some((key, title, about)) = general::search_copy(ui, key, entry.title) {
+            if let Some((key, title, about)) = general::search_copy(ui, key, &entry.title) {
                 entry.link = Link::Setting(Pane::General, key);
-                entry.title = title.unwrap_or(entry.title);
+                if let Some(title) = title {
+                    entry.title = title.into();
+                }
                 if let Some(about) = about {
                     entry.about = about.into();
                 }
@@ -216,6 +218,29 @@ fn general(ui: &Ui, c: &mut Catalog) {
         }
     }
     if ui.records_shortcuts() {
+        if ui
+            .view
+            .as_ref()
+            .is_some_and(|view| view.listener.shortcuts_configurable)
+        {
+            c.add(g, "configure-shortcuts", None, tr_both("Desktop shortcuts"))
+                .about(tr("Change the keys your desktop gave Hex"));
+        }
+        #[cfg(target_os = "macos")]
+        if Feature::MoreDictationShortcuts.on(&ui.settings) {
+            let count = ui.settings.extra_dictation_hotkeys.len();
+            for (index, key) in general::EXTRA_SHORTCUT_KEYS.iter().take(count).enumerate() {
+                let entry = c.add(g, key, None, tr_both("Extra shortcut {}"));
+                entry.title =
+                    crate::desktop::i18n::tr_fill("Extra shortcut {}", &(index + 1).to_string())
+                        .into();
+                entry.keywords = "dictation hotkey";
+            }
+            if count < general::EXTRA_SHORTCUT_KEYS.len() {
+                c.add(g, "add-extra-dictation", None, tr_both("Add shortcut"))
+                    .keywords("dictation hotkey");
+            }
+        }
         c.add(g, "dictation-shortcut", None, tr_both("Dictation shortcut"))
             .about(tr("The keys you press to dictate"))
             .keywords("hotkey keybind keys record trigger");
@@ -337,7 +362,10 @@ fn general(ui: &Ui, c: &mut Catalog) {
             .about(tr("Percent of the current output volume"))
             .keywords("duck volume quieter music");
     }
-    if caps.os == platform::Os::Macos && ui.settings.pause_browser_media {
+    if caps.os == platform::Os::Macos
+        && ui.settings.pause_browser_media
+        && ui.settings.recording_audio_behavior == RecordingAudioBehavior::PauseMedia
+    {
         c.add(
             g,
             "pause-browser-audio",

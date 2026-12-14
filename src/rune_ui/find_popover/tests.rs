@@ -124,7 +124,7 @@ fn every_settings_row_can_be_found_by_its_title_and_section() {
                     .iter()
                     .any(|e| e.title == title && e.section == section)
                 {
-                    let indexed: Vec<_> = found.iter().map(|e| (e.title, e.section)).collect();
+                    let indexed: Vec<_> = found.iter().map(|e| (&e.title, e.section)).collect();
                     problems.insert(format!(
                         "{pane:?} › {key} reads {title:?} under {section:?}, indexed as {indexed:?} ({scene})"
                     ));
@@ -438,7 +438,7 @@ fn a_sidebar_result_opens_its_row_and_the_results_stay() {
     );
     assert!(rt.find("sidebar-results").is_some());
     assert_eq!(
-        rt.state.find.sidebar.picked.map(|(link, _)| link),
+        rt.state.find.sidebar.picked.as_ref().map(|(link, _)| *link),
         Some(Link::Setting(Pane::General, "vocabulary"))
     );
     assert_eq!(landing(&rt.state), Some("vocabulary"));
@@ -560,7 +560,7 @@ fn one_letter_report() {
         println!("## {language}: {} entries", all.len());
         for letter in 'a'..='z' {
             let hits = rank(&all, &letter.to_string());
-            let first: Vec<_> = hits.iter().take(5).map(|e| e.title).collect();
+            let first: Vec<_> = hits.iter().take(5).map(|e| e.title.as_ref()).collect();
             println!("{letter} {:>3}  {}", hits.len(), first.join(" · "));
         }
     }

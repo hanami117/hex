@@ -1,8 +1,8 @@
 //! The Output pane (the `modes` experiment): what Hex does to every
 //! dictation before it pastes it, and what some apps use instead, read from
 //! `dictation_processing`. The pane only shows the steps; the person's agent
-//! changes them through `hex settings`, so the pane leads with Edit with
-//! agent, which copies a prompt saying where the steps live and what each
+//! changes them through `hex settings`, so the pane leads with Copy agent
+//! prompt, which copies a prompt saying where the steps live and what each
 //! can be.
 
 use crate::rune_ui::lists::row_button;
@@ -56,7 +56,7 @@ const TRY_FIELD: f32 = 28.0;
 pub(super) struct OutputPane {
     /// The Try field's sentence.
     pub(super) trial: TextEdit,
-    /// Edit with agent copied its prompt, until the pane is left.
+    /// Copy agent prompt copied its prompt, until the pane is left.
     pub(super) prompt_copied: bool,
     /// The Try sentence Labs › Fix results in Output's Fix this copied a
     /// prompt for; it reads Copied while the sentence stays the same.
@@ -791,7 +791,7 @@ fn fix_this(ui: &mut Ui, tx: &mut Tx) {
     ui.output.fix_copied = Some(trial);
 }
 
-/// What Edit with agent copies: where the steps live, their shape, the
+/// What Copy agent prompt copies: where the steps live, their shape, the
 /// built-in ones, and how to change them while Hex runs, so any coding
 /// agent can do it. With `fix`, a sentence and what Hex pastes for it,
 /// it ends asking for the right result.

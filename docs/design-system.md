@@ -21,8 +21,8 @@ raised, rounded content panel. A pane's header reads the same in every pane:
 the title, then the pane's view switch beside it, then search, filters, and
 actions at the end. A feature that is off shows its setup screen without that
 header: the setup's own icon, heading, and line name the pane, and its one
-button turns the feature on. Search settings (⌘K or Ctrl+K) lives in the
-sidebar, including during setup. A result names its destination and moves
+button turns the feature on. ⌘K or Ctrl+K opens the search popover. With inline search
+enabled, ⌘F or Ctrl+F focuses the sidebar field, including during setup. A result names its destination and moves
 focus there without changing a setting; its row stays shaded for a moment,
 and a draft still saving keeps it from opening. One index
 ([`find_popover/catalog.rs`](../src/rune_ui/find_popover/catalog.rs)) serves
@@ -172,7 +172,8 @@ the inner shape is free and takes its component's own token.
 | Badge, tone tag | 2 | `radius.xs` | |
 | Small button, value button | 4 | `radius.sm` | |
 | Selected segment | 4 | `radius.sm` | Track `md` (6) − 2 pt groove on every edge |
-| Prompt hover and search result | 4 | `radius.sm` | Card or popover `lg` (8) − 4 pt inset |
+| Prompt hover | 4 | `radius.sm` | Card `lg` (8) − 4 pt inset |
+| Search result | 6 | `radius.md` | |
 | Sidebar item, push button, select, text field, list row fill, error panel | 6 | `radius.md` | |
 | Card, detail card, window content panel, empty-state badge | 8 | `radius.lg` | Sits 16 inside the panel: free |
 | Modal, picker | 10 | `radius.xl` | Cards sit 16 inside: free, stay 8 |
