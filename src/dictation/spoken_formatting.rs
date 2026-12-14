@@ -31,6 +31,9 @@ const COMMANDS: &[(&[&str], Command)] = &[
 /// `c` lowercased with Spanish accents dropped, as the phrase lists are
 /// written: "Párrafo" reads as "parrafo".
 pub(super) fn fold(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
     let mut lower = c.to_lowercase();
     let lower = match (lower.next(), lower.next()) {
         (Some(single), None) => single,
@@ -106,7 +109,11 @@ fn apply_commands(transcript: &str, all_commands: bool) -> String {
 
 /// The command whose words start at `start`, and where they end.
 fn command_at(chars: &[char], start: usize) -> Option<(Command, usize)> {
+    let initial = fold(chars[start]);
     COMMANDS.iter().find_map(|(words, command)| {
+        if !words[0].starts_with(initial) {
+            return None;
+        }
         let mut position = start;
         for (number, word) in words.iter().enumerate() {
             if number > 0 {
