@@ -710,6 +710,7 @@ fn run_output_worker(
     state: &Mutex<WorkerState>,
     events: &mpsc::Sender<WorkerEvent>,
 ) {
+    prioritize_inference_thread();
     let mut paster = Paster::new(activity);
     let mut last_transcript = None;
     let mut ordered = OrderedOutputs::default();
@@ -796,6 +797,7 @@ fn run_processor_worker(
     events: &mpsc::Sender<WorkerEvent>,
     transformations: &crate::personal_commands::TransformationClient,
 ) {
+    prioritize_inference_thread();
     loop {
         let job = jobs
             .lock()
