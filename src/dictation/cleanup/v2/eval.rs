@@ -29,6 +29,10 @@ struct Case {
     text: String,
     #[serde(default)]
     protected_terms: Vec<String>,
+    #[serde(default)]
+    vocabulary: Vec<crate::dictation::vocabulary::VocabularyEntry>,
+    #[serde(default)]
+    replacements: Vec<crate::dictation::text_replacements::TextReplacement>,
     asr: Option<v3::config::Asr>,
     casual: Option<bool>,
 }
@@ -133,8 +137,22 @@ pub(crate) fn run(args: &Args) -> color_eyre::eyre::Result<()> {
     let model = Model::load(&args.model_dir).map_err(|e| eyre!(e))?;
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
-        let case: Case = serde_json::from_str(&line?)?;
+        let mut case: Case = serde_json::from_str(&line?)?;
+        // Optional local dictionary replay, in the same order as Nano
+        // dictation. Never load or change the user's profile from an eval.
+        let aliases = crate::dictation::vocabulary::corrections_for(&case.vocabulary);
+        let rules = crate::dictation::text_replacements::ReplacementSet::new(&case.replacements);
         let started = Instant::now();
+        if let Some(aliases) = aliases {
+            case.text = aliases.phrases.replace(&case.text);
+        }
+        let (text, written) = rules.apply_with(&Default::default(), case.text);
+        case.text = text;
+        case.protected_terms.extend(
+            crate::dictation::vocabulary::merged(&written, &case.vocabulary)
+                .into_iter()
+                .map(|entry| entry.term),
+        );
         let deadline = started + Duration::from_secs(1);
         let terms = ProtectedTerms::new(case.protected_terms.iter().map(String::as_str));
         let compounds =

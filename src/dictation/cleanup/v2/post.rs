@@ -137,9 +137,11 @@ const CLOSE_PUNCT: &[char] = &[
 
 /// Active mixed-case and technical hyphenated vocabulary terms indexed by
 /// their lowercase alphanumeric concatenation, in priority order.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct CompoundVocabulary {
     by_alnum: HashMap<String, String>,
+    // Saved spelling only. A word scraped from the screen cannot recase prose.
+    spellings: HashMap<String, String>,
 }
 
 impl CompoundVocabulary {
@@ -160,74 +162,87 @@ impl CompoundVocabulary {
         screen: impl IntoIterator<Item = &'b str>,
     ) -> Self {
         let mut by_alnum = HashMap::new();
+        let mut spellings = HashMap::new();
         for raw in terms {
             add(&mut by_alnum, raw, true);
+            let term = raw.trim();
+            let key = term.to_lowercase();
+            let words = term.split_whitespace().count();
+            let distinctive = match words {
+                1 => {
+                    is_plain_alnum(term)
+                        && term.chars().skip(1).any(char::is_uppercase)
+                        && !crate::dictation::short_terms::is_short_english_stopword(term)
+                }
+                2 | 3 => term
+                    .split_whitespace()
+                    .all(|w| is_plain_alnum(w) && w.starts_with(char::is_uppercase)),
+                _ => false,
+            };
+            if distinctive {
+                spellings.entry(key).or_insert_with(|| term.to_owned());
+            }
         }
         for raw in screen {
             add(&mut by_alnum, raw, false);
         }
-        Self { by_alnum }
+        Self {
+            by_alnum,
+            spellings,
+        }
     }
 
-    /// Joins 2-3 adjacent plain words whose lowercase alphanumeric letters
-    /// match an active compound term, preserving edge punctuation and "'s".
+    /// Keep punctuation and spaces outside a match, including inside code.
     pub(super) fn join(&self, rendered: &str) -> String {
-        if self.by_alnum.is_empty() || rendered.is_empty() {
+        if (self.by_alnum.is_empty() && self.spellings.is_empty()) || rendered.is_empty() {
             return rendered.to_owned();
         }
-        rendered
-            .split('\n')
-            .map(|subline| self.join_subline(subline))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    fn join_subline(&self, line: &str) -> String {
-        let leading_spaces = line.len() - line.trim_start_matches(' ').len();
-        let trimmed = &line[leading_spaces..];
-        if trimmed.is_empty() {
-            return line.to_owned();
-        }
-        let tokens: Vec<&str> = trimmed.split(' ').collect();
-        let mut out = Vec::with_capacity(tokens.len());
-        let mut index = 0;
-        while index < tokens.len() {
-            let mut matched = None;
-            for span in [3_usize, 2_usize] {
-                if index + span <= tokens.len()
-                    && let Some(joined) = self.try_span(&tokens[index..index + span])
-                {
-                    matched = Some((joined, span));
-                    break;
-                }
+        let mut out = String::with_capacity(rendered.len());
+        let mut key = String::new();
+        let mut in_code = false;
+        for (line_number, line) in rendered.split('\n').enumerate() {
+            if line_number != 0 {
+                out.push('\n');
             }
-            if let Some((joined, span)) = matched {
-                out.push(joined);
-                index += span;
-            } else {
-                out.push(tokens[index].to_owned());
+            let tokens: Vec<_> = line.split(' ').collect();
+            let mut index = 0;
+            while index < tokens.len() {
+                if index != 0 {
+                    out.push(' ');
+                }
+                let token = tokens[index];
+                let ticks = token.matches('`').count();
+                if !in_code && ticks == 0 {
+                    let remaining = &tokens[index..];
+                    if let Some((replacement, used)) =
+                        (1..=remaining.len().min(3)).rev().find_map(|n| {
+                            self.try_span(&remaining[..n], &mut key)
+                                .map(|text| (text, n))
+                        })
+                    {
+                        out.push_str(&replacement);
+                        index += used;
+                        continue;
+                    }
+                }
+                in_code ^= ticks % 2 != 0;
+                out.push_str(token);
                 index += 1;
             }
         }
-        format!("{}{}", &line[..leading_spaces], out.join(" "))
+        out
     }
 
-    fn try_span(&self, span: &[&str]) -> Option<String> {
+    fn try_span(&self, span: &[&str], key: &mut String) -> Option<String> {
         let first = span.first()?;
         let lead_len = first.len() - first.trim_start_matches(OPEN_QUOTES_BRACKETS).len();
         let lead = &first[..lead_len];
         let first_core = &first[lead_len..];
-        if !is_plain_alnum(first_core) {
-            return None;
-        }
-        let mut key = alnum_lower(first_core);
-        for &middle in &span[1..span.len() - 1] {
-            if !is_plain_alnum(middle) {
-                return None;
-            }
-            key.push_str(&alnum_lower(middle));
-        }
-        let last = *span.last()?;
+        let last = if span.len() == 1 {
+            first_core
+        } else {
+            *span.last()?
+        };
         let trimmed_last = last.trim_end_matches(|ch: char| {
             matches!(
                 ch,
@@ -245,7 +260,46 @@ impl CompoundVocabulary {
         if !is_plain_alnum(last_core) {
             return None;
         }
-        key.push_str(&alnum_lower(last_core));
+        key.clear();
+        for (i, word) in span.iter().enumerate() {
+            let core = if i + 1 == span.len() {
+                last_core
+            } else if i == 0 {
+                first_core
+            } else {
+                word
+            };
+            if !is_plain_alnum(core) {
+                return None;
+            }
+            if i != 0 {
+                key.push(' ');
+            }
+            if core.is_ascii() {
+                let offset = key.len();
+                key.push_str(core);
+                key[offset..].make_ascii_lowercase();
+            } else {
+                key.push_str(&core.to_lowercase());
+            }
+        }
+        if let Some(canonical) = self.spellings.get(key.as_str()) {
+            return Some(format!("{lead}{canonical}{possessive}{trail}"));
+        }
+        if span.len() == 1 {
+            return None;
+        }
+        key.retain(|c| c != ' ');
+        // An acronym may be dictated letter by letter. Never collapse
+        // ordinary words ("in line") into an all-caps term.
+        if span.len() == 3
+            && key.len() == 3
+            && let Some(term) = self.spellings.get(key.as_str())
+            && term.bytes().all(|b| b.is_ascii_uppercase())
+        {
+            return Some(format!("{lead}{term}{possessive}{trail}"));
+        }
+        let canonical = self.by_alnum.get(key.as_str())?;
         if key.chars().count() < 5 {
             let mut cores = Vec::with_capacity(span.len());
             cores.push(first_core);
@@ -260,7 +314,6 @@ impl CompoundVocabulary {
                 return None;
             }
         }
-        let canonical = self.by_alnum.get(&key)?;
         Some(format!("{lead}{canonical}{possessive}{trail}"))
     }
 }
@@ -363,7 +416,13 @@ fn match_case(template: &str, lower_value: &str) -> String {
 /// Guarded strictly so normal prose ("meet at noon", "look at example.com",
 /// "check billing.ts at github.com", "v2.1 at example.com") stays untouched.
 pub(super) fn normalize_mixed_dot_emails(text: &str) -> String {
-    if !text.contains('.') {
+    // A local part must have a dot immediately followed by an ASCII
+    // letter. Ordinary sentence endings need no regex search.
+    if !text
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0] == b'.' && pair[1].is_ascii_alphabetic())
+    {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());

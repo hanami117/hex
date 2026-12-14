@@ -241,12 +241,16 @@ pub(crate) fn merged(first: &[VocabularyEntry], then: &[VocabularyEntry]) -> Vec
     if first.is_empty() {
         return then.to_vec();
     }
+    let mut seen: std::collections::HashSet<_> = first
+        .iter()
+        .map(|entry| entry.term.to_lowercase())
+        .collect();
     let mut list = first.to_vec();
-    for entry in then {
-        if !contains(&list, &entry.term) {
-            list.push(entry.clone());
-        }
-    }
+    list.extend(
+        then.iter()
+            .filter(|entry| seen.insert(clean(&entry.term).to_lowercase()))
+            .cloned(),
+    );
     list
 }
 
@@ -388,9 +392,31 @@ fn bias_for_with_screen(
 /// transcript needs, while the boost is not Off: each listed spelling
 /// replaced by its term. `None` when the boost is off or the list holds no
 /// usable spelling.
-pub(crate) fn sounds_like_corrections() -> Option<SoundsLikeCorrections> {
+pub(crate) fn sounds_like_corrections() -> Option<std::sync::Arc<SoundsLikeCorrections>> {
     let boost = VocabularyBoost::from_index(BOOST.load(Ordering::Relaxed));
-    corrections_for_boost(boost, &transcription_entries())
+    if boost == VocabularyBoost::Off {
+        return None;
+    }
+    let entries = transcription_entries();
+    // Keep just the last compiled dictionary on this model worker. Screen
+    // terms belong to one capture and must not outlive it in this cache.
+    if DICTATING.get() && SCREEN_TERMS.with_borrow(|terms| !terms.is_empty()) {
+        return corrections_for(&entries).map(std::sync::Arc::new);
+    }
+    type Cached = (
+        Vec<VocabularyEntry>,
+        Option<std::sync::Arc<SoundsLikeCorrections>>,
+    );
+    thread_local! {
+        static LAST: RefCell<Cached> = const { RefCell::new((Vec::new(), None)) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if last.0 != entries {
+            let compiled = corrections_for_boost(boost, &entries).map(std::sync::Arc::new);
+            *last = (entries, compiled);
+        }
+        last.1.clone()
+    })
 }
 
 /// `sounds_like_corrections` without the globals, with the boost check.
@@ -407,7 +433,7 @@ fn corrections_for_boost(
 /// The spelling corrections one run applies, split by where they can match.
 pub(crate) struct SoundsLikeCorrections {
     /// Every listed spelling, for the text and its segments.
-    phrases: ReplacementSet,
+    pub(super) phrases: ReplacementSet,
     /// Only single-word spellings, for the timed words: a multi-word spelling
     /// cannot match inside one word.
     words: ReplacementSet,
@@ -421,7 +447,7 @@ pub(crate) struct SoundsLikeCorrections {
 /// other occurrences of the term keep their own casing too. The bias cap is
 /// Parakeet's and does not apply: these replace text after a run instead of
 /// steering its decode.
-fn corrections_for(entries: &[VocabularyEntry]) -> Option<SoundsLikeCorrections> {
+pub(super) fn corrections_for(entries: &[VocabularyEntry]) -> Option<SoundsLikeCorrections> {
     let mut phrases = Vec::new();
     let mut words = Vec::new();
     // Every entry's term is protected, even one that lists no spellings, so
