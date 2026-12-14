@@ -558,12 +558,14 @@ fn the_interface_language_menu_is_system_first_then_alphabetical() {
         .iter()
         .position(|(code, _)| *code == Some("de"))
         .unwrap();
+    scroll_into_view(&mut rt, "interface-language", "general-scroll");
     pick(&mut rt, "interface-language", deutsch);
     assert_eq!(
         rt.state.settings.ui_language.as_deref(),
         Some("de"),
         "the chosen row is the language it shows, not the catalog's index"
     );
+    scroll_into_view(&mut rt, "interface-language", "general-scroll");
     pick(&mut rt, "interface-language", 0);
     assert_eq!(rt.state.settings.ui_language, None);
 }
