@@ -86,6 +86,7 @@ pub(crate) struct Bpe {
     bytes: [Option<u32>; 256],
     /// Added tokens a word may hold, longest first.
     added: Vec<(String, u32)>,
+    added_initial: [bool; 256],
     pub(crate) cls: u32,
     pub(crate) sep: u32,
 }
@@ -176,7 +177,12 @@ impl Bpe {
             .map(|token| (token.content.clone(), token.id))
             .collect();
         added.sort_by_key(|(content, _)| std::cmp::Reverse(content.len()));
+        let mut added_initial = [false; 256];
+        for (token, _) in &added {
+            added_initial[usize::from(token.as_bytes()[0])] = true;
+        }
         Ok(Self {
+            added_initial,
             #[cfg(test)]
             vocab,
             merges,
@@ -189,9 +195,20 @@ impl Bpe {
 
     /// One word's ids.
     pub(crate) fn word(&self, word: &str) -> Vec<u32> {
-        let word: String = word.nfc().collect();
-        let mut ids = Vec::new();
-        let mut rest = word.as_str();
+        let normalized;
+        let mut rest = if word.is_ascii() {
+            word
+        } else {
+            normalized = word.nfc().collect::<String>();
+            &normalized
+        };
+        let mut ids = Vec::with_capacity(word.len().min(32));
+        // Most words cannot contain any added token. Check the loaded
+        // vocabulary's initial bytes before searching for individual tokens.
+        if !rest.bytes().any(|b| self.added_initial[usize::from(b)]) {
+            self.text(rest, &mut ids);
+            return ids;
+        }
         while !rest.is_empty() {
             // The leftmost added token, the longest where two start together.
             let found = self
@@ -213,6 +230,11 @@ impl Bpe {
     }
 
     fn text(&self, text: &str, ids: &mut Vec<u32>) {
+        // An ASCII word made of letters alone is exactly one regex match.
+        if text.bytes().all(|b| b.is_ascii_alphabetic()) {
+            self.piece(text, ids);
+            return;
+        }
         for piece in PIECES.find_iter(text) {
             self.piece(piece.as_str(), ids);
         }
@@ -221,12 +243,14 @@ impl Bpe {
     /// Merges a piece's byte-level characters, the lowest rank first and
     /// the leftmost of equal ranks, as Hugging Face's BPE does.
     fn piece(&self, piece: &str, ids: &mut Vec<u32>) {
-        let mut symbols: Vec<u32> = piece
-            .bytes()
-            .filter_map(|byte| self.bytes[usize::from(byte)])
-            .collect();
+        let start = ids.len();
+        ids.extend(
+            piece
+                .bytes()
+                .filter_map(|byte| self.bytes[usize::from(byte)]),
+        );
         loop {
-            let best = symbols
+            let best = ids[start..]
                 .windows(2)
                 .enumerate()
                 .filter_map(|(at, pair)| {
@@ -236,10 +260,9 @@ impl Bpe {
                 })
                 .min();
             let Some((_, at, merged)) = best else { break };
-            symbols[at] = merged;
-            symbols.remove(at + 1);
+            ids[start + at] = merged;
+            ids.remove(start + at + 1);
         }
-        ids.extend(symbols);
     }
 
     /// The id of a whole token, for tests.
