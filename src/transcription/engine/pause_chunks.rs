@@ -146,7 +146,8 @@ impl PauseChunks {
     /// CI host, checking the real platform default before overriding it.
     #[cfg(test)]
     pub(crate) fn emulate_nano_speculation(&mut self) {
-        assert_eq!(self.speculate, cfg!(target_os = "macos"));
+        let baseline = std::env::var_os("HEX_BENCH_BASELINE").is_some();
+        assert_eq!(self.speculate, cfg!(target_os = "macos") && !baseline);
         self.speculate = true;
     }
 
