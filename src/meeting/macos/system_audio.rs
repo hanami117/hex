@@ -259,8 +259,9 @@ impl ProcessTapSource {
     /// Delivers drained audio, marking the first packet after a tap opened or
     /// swapped in. An empty push delivers nothing and keeps the mark.
     fn send(&mut self, sink: &PacketSink, samples: Vec<f32>) {
-        let resumed = !samples.is_empty() && std::mem::take(&mut self.resumed);
-        sink.send_stream(SAMPLE_RATE, samples, resumed);
+        if sink.send_stream(SAMPLE_RATE, samples, self.resumed) {
+            self.resumed = false;
+        }
     }
 
     fn rebuild(&mut self, recorded: Recorded, sink: &PacketSink) -> Result<()> {

@@ -89,7 +89,7 @@ impl PacketSink {
     /// `resumed` marks the first packet after the source opened or swapped,
     /// so the writer pads the break before it however short.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn send_stream(&self, sample_rate: u32, samples: Vec<f32>, resumed: bool) {
+    pub(super) fn send_stream(&self, sample_rate: u32, samples: Vec<f32>, resumed: bool) -> bool {
         let arrival_us = self.elapsed_us();
         self.deliver_at(
             sample_rate,
@@ -99,7 +99,7 @@ impl PacketSink {
             true,
             arrival_us,
             resumed,
-        );
+        )
     }
 
     /// [`Self::send`] for a chunk the input stream timed: placed on the
@@ -113,18 +113,18 @@ impl PacketSink {
         clock: &mut CaptureClock,
     ) {
         let arrival_us = clock.arrival_us(captured, self.elapsed_us());
-        // An empty push (the resampler still filling) delivers nothing, so it
-        // leaves the stream's first packet to the next chunk.
-        let resumed = !samples.is_empty() && clock.starts_stream();
-        self.deliver_at(
+        // An empty push or a full queue leaves the restart marker pending.
+        if self.deliver_at(
             sample_rate,
             samples,
             None,
             microphone_left_out(),
             true,
             arrival_us,
-            resumed,
-        );
+            clock.starts_stream(),
+        ) {
+            clock.mark_delivered();
+        }
     }
 
     fn elapsed_us(&self) -> u64 {
@@ -163,9 +163,9 @@ impl PacketSink {
         observe: bool,
         arrival_us: u64,
         resumed: bool,
-    ) {
+    ) -> bool {
         if samples.is_empty() {
-            return;
+            return false;
         }
         if observe {
             self.delivered.fetch_add(1, Ordering::Relaxed);
@@ -193,8 +193,13 @@ impl PacketSink {
             samples,
             resumed,
         };
-        if matches!(self.sender.try_send(packet), Err(TrySendError::Full(_))) {
-            self.drops.fetch_add(1, Ordering::Relaxed);
+        match self.sender.try_send(packet) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 }
@@ -1615,6 +1620,29 @@ mod tests {
         silence.reset();
         silence.observe(1_000, &[0.0; 20_000]);
         assert!(!silence.stalled(), "the new stream must carry sound again");
+    }
+
+    #[test]
+    fn the_first_accepted_packet_keeps_the_restart_marker_after_a_full_queue() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let sink = PacketSink {
+            source: MeetingSource::Microphone,
+            sender,
+            drops: Arc::new(AtomicU64::new(0)),
+            delivered: Arc::new(AtomicU64::new(0)),
+            clock: Instant::now(),
+            system_silence: None,
+        };
+        let mut clock = CaptureClock::default();
+        let at = crate::audio::CaptureInstant::ZERO;
+        sink.send_samples(1_000, vec![0.0], None, false);
+        sink.send_captured(1_000, vec![0.5], at, &mut clock);
+        assert_eq!(sink.drops.load(Ordering::Relaxed), 1);
+        receiver.try_recv().unwrap();
+        for resumed in [true, false] {
+            sink.send_captured(1_000, vec![0.5], at, &mut clock);
+            assert_eq!(receiver.try_recv().unwrap().resumed, resumed);
+        }
     }
 
     /// Labs › Mute the microphone while recording: a muted microphone's

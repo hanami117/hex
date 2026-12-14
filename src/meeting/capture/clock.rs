@@ -28,9 +28,13 @@ pub(super) struct CaptureClock {
 
 impl CaptureClock {
     /// Whether the packet about to be delivered is this stream's first: the
-    /// writer pads the break before it however short (#3926). True once.
-    pub(super) fn starts_stream(&mut self) -> bool {
-        !std::mem::replace(&mut self.started, true)
+    /// writer pads the break before it however short (#3926).
+    pub(super) fn starts_stream(&self) -> bool {
+        !self.started
+    }
+
+    pub(super) fn mark_delivered(&mut self) {
+        self.started = true;
     }
 
     /// The meeting-clock time, in microseconds, of a chunk captured through
@@ -85,6 +89,7 @@ mod tests {
     fn only_a_new_streams_first_packet_follows_a_break() {
         let mut clock = CaptureClock::default();
         assert!(clock.starts_stream());
+        clock.mark_delivered();
         assert!(!clock.starts_stream());
         // A switched or reopened input starts a new clock, and a new stream.
         clock = CaptureClock::default();
