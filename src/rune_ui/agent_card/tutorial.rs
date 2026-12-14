@@ -8,9 +8,13 @@ use super::*;
 use crate::rune_ui::controls::{CardRow, section};
 use crate::rune_ui::lists::{STEP_BADGE, lead_mark, step_badge};
 
+fn installed(state: &AgentCard) -> bool {
+    state.cli_state() != Some(cli::State::OwnedByAnother) && state.pending() == 0
+}
+
 /// Whether the setup is finished: everything installed and a prompt copied.
 pub(in crate::rune_ui) fn tutorial_done(ui: &Ui) -> bool {
-    ui.settings.labs.settings_rows_agents_done && ui.agent_card.next_step().is_none()
+    ui.settings.labs.settings_rows_agents_done && installed(&ui.agent_card)
 }
 
 /// The group's first row, where settings search lands.
@@ -52,7 +56,7 @@ pub(in crate::rune_ui) fn rows_v2(ui: &Ui, p: Paint) -> El {
 
 fn step_rows(ui: &Ui, p: Paint) -> Vec<CardRow> {
     let state = &ui.agent_card;
-    let installed = state.next_step().is_none();
+    let installed = installed(state);
     let found = state.statuses.iter().any(|status| status.found);
     let install = match (state.next_step(), state.ready_label()) {
         (Some(step), _) => Some(

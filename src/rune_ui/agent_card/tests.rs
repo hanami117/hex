@@ -526,6 +526,15 @@ fn a_scene_never_reads_this_computer_s_agents() {
 }
 
 #[test]
+fn a_foreign_hex_command_blocks_the_tutorial_even_after_copying_a_prompt() {
+    let mut rt = runtime("mac-settings-rows-agents-done");
+    assert!(tutorial::tutorial_done(&rt.state));
+    rt.state.agent_card.cli.as_mut().unwrap().state = cli::State::OwnedByAnother;
+    assert!(!tutorial::tutorial_done(&rt.state));
+    assert_eq!(tutorial::first_row_key(&rt.state), "agent-step-install");
+}
+
+#[test]
 fn a_prompt_reads_as_a_button_that_copies() {
     let rt = runtime("mac-settings");
     for prompt in Prompt::ALL {
