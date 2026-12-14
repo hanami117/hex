@@ -65,8 +65,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
+use rubato::{Fft, FixedSync, Resampler, WindowFunction};
+use streaming_resampler::{append_block, flush_chunk};
 
 use crate::audio::CaptureInstant;
 use crate::transcription::engine::{LiveStream, Partial, PauseChunks, TranscriptionEngine};
@@ -686,6 +686,7 @@ struct Recording {
     press_lead_ms: Option<i64>,
     max_chunk_gap: Duration,
     input_buffer: Vec<f32>,
+    delay_remaining: usize,
     resampler: Option<Fft<f32>>,
     stream: Option<LiveStream>,
     pause_chunks: Option<Box<PauseChunks>>,
@@ -789,6 +790,7 @@ impl Recording {
             press_lead_ms: None,
             max_chunk_gap: Duration::ZERO,
             input_buffer: Vec::with_capacity(block),
+            delay_remaining: resampler.as_ref().map_or(0, Fft::output_delay),
             resampler,
             stream: None,
             pause_chunks: None,
@@ -826,25 +828,35 @@ impl Recording {
         let mut samples = &samples[..accepted];
         self.source_samples += accepted;
         if let Some(resampler) = &mut self.resampler {
-            let max_buf = MAX_RECORDING_SAMPLES + resampler.output_delay();
             let block = resampler.input_frames_next();
             while !samples.is_empty() {
-                let take = samples.len().min(block - self.input_buffer.len());
-                self.input_buffer.extend_from_slice(&samples[..take]);
-                samples = &samples[take..];
-                if self.input_buffer.len() == block {
-                    let out = resample_chunk(resampler, &self.input_buffer, false);
-                    let room = max_buf.saturating_sub(self.samples.len());
-                    self.samples.extend_from_slice(&out[..out.len().min(room)]);
+                let start = self.samples.len();
+                if self.input_buffer.is_empty() && samples.len() >= block {
+                    append_block(resampler, &samples[..block], &mut self.samples);
+                    samples = &samples[block..];
+                } else {
+                    let take = samples.len().min(block - self.input_buffer.len());
+                    self.input_buffer.extend_from_slice(&samples[..take]);
+                    samples = &samples[take..];
+                    if self.input_buffer.len() < block {
+                        break;
+                    }
+                    append_block(resampler, &self.input_buffer, &mut self.samples);
                     self.input_buffer.clear();
                 }
+                if self.delay_remaining != 0 {
+                    let skip = self.delay_remaining.min(self.samples.len() - start);
+                    self.delay_remaining -= skip;
+                    self.samples.drain(start..start + skip);
+                }
+                self.samples.truncate(MAX_RECORDING_SAMPLES);
             }
         } else {
             let room = MAX_RECORDING_SAMPLES.saturating_sub(self.samples.len());
             self.samples
                 .extend_from_slice(&samples[..samples.len().min(room)]);
         }
-        if self.source_samples >= max_source || self.recorded_samples() >= MAX_RECORDING_SAMPLES {
+        if self.source_samples >= max_source || self.samples.len() >= MAX_RECORDING_SAMPLES {
             self.limit_reached = true;
         }
         accepted
@@ -872,16 +884,8 @@ impl Recording {
     /// Classifies the 16 kHz audio the voice track has not seen, in
     /// final-clip coordinates.
     fn track_voice(&mut self) {
-        let delay = self.resampler.as_ref().map_or(0, Fft::output_delay);
-        let recorded = &self.samples[delay.min(self.samples.len())..];
-        let fresh = &recorded[self.voice.consumed.min(recorded.len())..];
-        self.voice.extend(fresh);
-    }
-
-    /// Clip samples recorded so far, past the resampler's output delay.
-    fn recorded_samples(&self) -> usize {
-        let delay = self.resampler.as_ref().map_or(0, Fft::output_delay);
-        self.samples.len().saturating_sub(delay)
+        self.voice
+            .extend(&self.samples[self.voice.consumed.min(self.samples.len())..]);
     }
 
     /// Counts this recording as intentional, starting the environment that
@@ -920,7 +924,7 @@ impl Recording {
     /// should now ignore, or `None` when the report does not move it.
     fn note_suppression_through(&mut self, at: CaptureInstant) -> Option<usize> {
         let through =
-            opening_head::effective_through(self.recorded_samples(), self.recorded_through, at);
+            opening_head::effective_through(self.samples.len(), self.recorded_through, at);
         if through <= self.output_suppression_through {
             return None;
         }
@@ -953,8 +957,7 @@ impl Recording {
     /// resampler delay), and never past the clip a finish will keep: the limit
     /// is in those same coordinates.
     fn feed_stream(&mut self) {
-        let delay = self.resampler.as_ref().map_or(0, Fft::output_delay);
-        let recorded = &self.samples[delay.min(self.samples.len())..];
+        let recorded = &self.samples;
         let available = self
             .feed_limit
             .map_or(recorded.len(), |limit| limit.min(recorded.len()));
@@ -982,14 +985,14 @@ impl Recording {
                 .min(MAX_RECORDING_SAMPLES);
             if !self.input_buffer.is_empty() {
                 self.samples
-                    .extend(resample_chunk(resampler, &self.input_buffer, true));
+                    .extend(flush_chunk(resampler, &self.input_buffer));
             }
-            let output_delay = resampler.output_delay();
+            let output_delay = self.delay_remaining;
             for _ in 0..8 {
                 if self.samples.len() >= expected_samples + output_delay {
                     break;
                 }
-                self.samples.extend(resample_chunk(resampler, &[], true));
+                self.samples.extend(flush_chunk(resampler, &[]));
             }
             self.samples.drain(..output_delay.min(self.samples.len()));
             self.samples.truncate(expected_samples);
@@ -999,21 +1002,6 @@ impl Recording {
         }
         self.samples
     }
-}
-
-/// Resamples one mono chunk. A partial chunk is padded with silence, so an
-/// empty partial chunk flushes the resampler's delay.
-fn resample_chunk(resampler: &mut Fft<f32>, samples: &[f32], partial: bool) -> Vec<f32> {
-    let input =
-        InterleavedSlice::new(samples, 1, samples.len()).expect("mono chunk fits its slice");
-    let indexing = partial.then(|| Indexing {
-        partial_len: Some(samples.len()),
-        ..Indexing::default()
-    });
-    resampler
-        .process(&input, indexing.as_ref())
-        .expect("fixed-rate resampling must succeed")
-        .take_data()
 }
 
 impl DictationCapture {
@@ -1305,8 +1293,7 @@ impl DictationCapture {
         let Some(recording) = &self.recording else {
             return &[];
         };
-        let delay = recording.resampler.as_ref().map_or(0, Fft::output_delay);
-        let available = &recording.samples[delay.min(recording.samples.len())..];
+        let available = &recording.samples;
         &available[start.min(available.len())..]
     }
 
@@ -1489,12 +1476,10 @@ impl DictationCapture {
         // Nano can inspect the tail while the owner is still draining it,
         // including a word that continues past the base tail. This grants
         // no extra capture time. take_usable rejects cuts beyond the clip.
-        let delay = recording.resampler.as_ref().map_or(0, Fft::output_delay);
-        let recorded = &recording.samples[delay.min(recording.samples.len())..];
         let lookahead = if recording
             .pause_chunks
             .as_deref_mut()
-            .is_some_and(|chunks| chunks.prepare_release(recorded))
+            .is_some_and(|chunks| chunks.prepare_release(&recording.samples))
         {
             if tail == POST_RELEASE_TAIL {
                 MAX_RELEASE_TAIL
