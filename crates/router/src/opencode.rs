@@ -1130,6 +1130,9 @@ fn inline_contact_sheet(directory: &Path, bundle: &ScrawlBundle) -> Vec<serde_js
         .then_some(crate::env::get().as_png)
         .flatten()
         .and_then(|as_png| as_png(&bytes).ok())
+        // Four base64 characters carry three bytes. Fall back to the
+        // original sheet if the conversion alone exceeds the budget.
+        .filter(|png| png.len() <= MAX_INLINE_BYTES / 4 * 3)
         .map(|png| base64(&png));
     let (name, mime, encoded) = match png {
         Some(encoded) => (
@@ -1954,6 +1957,14 @@ mod host_transport {
             files[0]["uri"],
             format!("data:image/png;base64,{}", base64(b"\x89PNG\r\n\x1a\n"))
         );
+        // A small WebP is still usable when its PNG would exceed the cap.
+        let _entered = env::enter(Arc::new(Env {
+            as_png: Some(|_| Ok(vec![0; MAX_INLINE_BYTES / 4 * 3 + 1])),
+            ..Default::default()
+        }));
+        let files = inline_contact_sheet(&bundle, &with_sheet);
+        assert_eq!(files[0]["name"], "contact-sheet.webp");
+        assert_eq!(files[0]["mime"], "image/webp");
         // A sheet the host can't convert still goes, as WebP.
         let _entered = env::enter(Arc::new(Env {
             as_png: Some(refuses),
