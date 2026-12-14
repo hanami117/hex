@@ -451,7 +451,7 @@ fn open_pinned_source(
     default: Option<&Device>,
     default_name: Option<&str>,
 ) -> Option<Result<Opened>> {
-    use crate::linux::input::route::{Routed, pinned_source, route_streams_to};
+    use crate::linux::input::route::{Routed, pinned_source, route_streams_to, stream_indices};
 
     if request.device_override.is_some() || request.call_input.is_some() {
         return None;
@@ -466,12 +466,12 @@ fn open_pinned_source(
         return None;
     }
     let pinned = pinned_source(selected)?;
-    let routed = |first: bool| {
-        match route_streams_to(&pinned, first) {
+    let routed = |previous: Option<&[u32]>| {
+        match route_streams_to(&pinned, previous) {
             Routed::Pinned => return Selection::InUse,
             // The bypass itself is logged once when it is found.
             Routed::Bypassed => {}
-            Routed::Elsewhere if first => tracing::warn!(
+            Routed::Elsewhere if previous.is_some() => tracing::warn!(
                 selected = %pinned.description,
                 "could not move the microphone to the saved one; recording from the system default"
             ),
@@ -484,9 +484,10 @@ fn open_pinned_source(
     };
     if request.keep.as_deref() == Some(pinned.description.as_str()) {
         return Some(Ok(Opened::Unchanged {
-            selection: routed(false),
+            selection: routed(None),
         }));
     }
+    let previous = stream_indices();
     let input = AudioInput::open_device(
         device,
         pinned.description.clone(),
@@ -496,7 +497,9 @@ fn open_pinned_source(
         request.voice_processing_fallback,
     );
     Some(input.map(|mut input| {
-        input.selection = routed(true);
+        input.selection = previous
+            .as_deref()
+            .map_or(Selection::Unopenable, |indices| routed(Some(indices)));
         Opened::Input(Box::new(input))
     }))
 }

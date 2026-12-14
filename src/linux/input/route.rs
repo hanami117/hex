@@ -62,7 +62,7 @@ struct Source {
     name: String,
     description: String,
     #[serde(default)]
-    properties: std::collections::HashMap<String, String>,
+    properties: std::collections::HashMap<String, serde_json::Value>,
     #[serde(default)]
     ports: Vec<Port>,
     #[serde(default)]
@@ -78,7 +78,7 @@ struct Port {
 
 impl Source {
     fn property(&self, key: &str) -> Option<&str> {
-        self.properties.get(key).map(String::as_str)
+        self.properties.get(key).and_then(serde_json::Value::as_str)
     }
 
     fn is_bluetooth(&self) -> bool {
@@ -110,7 +110,7 @@ struct SourceOutput {
     index: u32,
     source: u32,
     #[serde(default)]
-    properties: std::collections::HashMap<String, String>,
+    properties: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// The Bluetooth default source and the input standing in for it.
@@ -222,13 +222,19 @@ fn pinned_in(selected: &str, sources: &[Source]) -> Option<PinnedSource> {
         })
 }
 
+/// A replacement stream must appear separately from any input still open.
+pub(crate) fn stream_indices() -> Option<Vec<u32>> {
+    own_streams(std::process::id()).map(|own| own.into_iter().map(|stream| stream.index).collect())
+}
+
 /// Moves this process's capture streams to `pinned` from whichever source
 /// they are on, waiting up to two seconds for a just-opened stream to appear
-/// when `wait_for_stream`, else looking once. Reports whether every one of
+/// when `previous` is given, else looking once. Reports whether every one of
 /// them records from `pinned`: ALSA's default device is the only one that
 /// records through the sound server, so until then Hex records from another
 /// source. Called from the open, which never runs on the capture callback.
-pub(crate) fn route_streams_to(pinned: &PinnedSource, wait_for_stream: bool) -> Routed {
+pub(crate) fn route_streams_to(pinned: &PinnedSource, previous: Option<&[u32]>) -> Routed {
+    let wait_for_stream = previous.is_some();
     let pid = std::process::id();
     let deadline = if wait_for_stream {
         STREAM_DEADLINE
@@ -236,14 +242,21 @@ pub(crate) fn route_streams_to(pinned: &PinnedSource, wait_for_stream: bool) -> 
         Duration::ZERO
     };
     let started = Instant::now();
+    let current_streams = || {
+        let mut own = own_streams(pid)?;
+        if let Some(previous) = previous {
+            own.retain(|stream| !previous.contains(&stream.index));
+        }
+        Some(own)
+    };
     let on_pinned_now = || {
-        own_streams(pid).is_some_and(|own| {
+        current_streams().is_some_and(|own| {
             let (to_move, on_pinned) = streams_to_move(&own, pinned.index);
             to_move.is_empty() && on_pinned
         })
     };
     loop {
-        let own = own_streams(pid);
+        let own = current_streams();
         if own.as_ref().is_some_and(|own| !own.is_empty()) {
             set_default_bypasses_sound_server(false);
         }
@@ -318,13 +331,17 @@ fn own_streams(pid: u32) -> Option<Vec<SourceOutput>> {
 }
 
 fn own_in(outputs: Vec<SourceOutput>, pid: u32) -> Vec<SourceOutput> {
-    let pid = pid.to_string();
+    let pid_text = pid.to_string();
     outputs
         .into_iter()
         .filter(|output| {
             [PID_PROPERTY, APPLICATION_PID_PROPERTY]
                 .iter()
-                .any(|key| output.properties.get(*key) == Some(&pid))
+                .filter_map(|key| output.properties.get(*key))
+                .any(|value| {
+                    value.as_str() == Some(pid_text.as_str())
+                        || value.as_u64() == Some(u64::from(pid))
+                })
         })
         .collect()
 }
@@ -506,14 +523,15 @@ mod tests {
               {"index": 10, "source": 3, "properties": {"hex.process.id": "42"}},
               {"index": 11, "source": 3, "properties": {"application.process.id": "42"}},
               {"index": 12, "source": 3, "properties": {"application.process.id": "7"}},
-              {"index": 13, "source": 3}
+              {"index": 13, "source": 3},
+              {"index": 14, "source": 3, "properties": {"application.process.id": 42, "other": false}}
             ]"#,
         )
         .unwrap();
         let own = own_in(outputs, 42);
         assert_eq!(
             own.iter().map(|output| output.index).collect::<Vec<_>>(),
-            [10, 11]
+            [10, 11, 14]
         );
     }
 
