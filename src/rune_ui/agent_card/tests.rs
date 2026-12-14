@@ -529,7 +529,11 @@ fn a_scene_never_reads_this_computer_s_agents() {
 fn a_foreign_hex_command_blocks_the_tutorial_even_after_copying_a_prompt() {
     let mut rt = runtime("mac-settings-rows-agents-done");
     assert!(tutorial::tutorial_done(&rt.state));
-    rt.state.agent_card.cli.as_mut().unwrap().state = cli::State::OwnedByAnother;
+    rt.state.agent_card.cli.as_mut().unwrap().off_path = true;
+    assert!(!tutorial::tutorial_done(&rt.state));
+    let cli = rt.state.agent_card.cli.as_mut().unwrap();
+    cli.off_path = false;
+    cli.state = cli::State::OwnedByAnother;
     assert!(!tutorial::tutorial_done(&rt.state));
     assert_eq!(tutorial::first_row_key(&rt.state), "agent-step-install");
 }

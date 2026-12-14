@@ -9,7 +9,11 @@ use crate::rune_ui::controls::{CardRow, section};
 use crate::rune_ui::lists::{STEP_BADGE, lead_mark, step_badge};
 
 fn installed(state: &AgentCard) -> bool {
-    state.cli_state() != Some(cli::State::OwnedByAnother) && state.pending() == 0
+    state
+        .cli
+        .as_ref()
+        .is_none_or(|status| status.state == cli::State::Installed && !status.off_path)
+        && state.pending() == 0
 }
 
 /// Whether the setup is finished: everything installed and a prompt copied.

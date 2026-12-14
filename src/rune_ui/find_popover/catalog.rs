@@ -141,6 +141,22 @@ fn mode_settings(ui: &Ui, c: &mut Catalog) {
         c.add(pane, "name", None, tr_both("Name"));
         c.add(pane, "applications-row", None, tr_both("Applications"));
     }
+    c.add(
+        pane,
+        "add-correction",
+        Some(tr("Corrections")),
+        tr_both("Add correction"),
+    );
+    if !crate::policy::Policy::current().locks(crate::policy::Lock::Transforms)
+        && !ui.modes.status.transformations.is_empty()
+    {
+        c.add(
+            pane,
+            "add-transformation",
+            Some(tr("Transformations")),
+            tr_both("Add transformation"),
+        );
+    }
     let section = Some(tr("Processing"));
     c.add(
         pane,

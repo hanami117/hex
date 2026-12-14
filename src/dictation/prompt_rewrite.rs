@@ -250,7 +250,10 @@ pub(crate) fn without_empty_sections(answer: &str) -> String {
 /// A section heading: a line of its own ending in a colon, not a list item.
 fn is_heading(line: &str) -> bool {
     let line = line.trim();
-    line.len() > 1 && line.ends_with(':') && !line.starts_with("- ")
+    !line.starts_with("- ")
+        && line
+            .strip_suffix([':', '：'])
+            .is_some_and(|title| !title.is_empty())
 }
 
 /// A list item that only says the section is empty.
@@ -357,6 +360,10 @@ mod tests {
 
     #[test]
     fn translated_placeholders_drop_only_empty_sections() {
+        assert_eq!(
+            without_empty_sections("修正。\n\n質問：\n- なし。"),
+            "修正。"
+        );
         for item in ["Ninguna.", "Aucune.", "なし。"] {
             let prompt = format!("Fix it.\n\nQuestions:\n- {item}");
             assert_eq!(without_empty_sections(&prompt), "Fix it.");
