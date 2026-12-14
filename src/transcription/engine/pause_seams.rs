@@ -83,6 +83,54 @@ fn reaches_tail(window: &Range<usize>, count: usize) -> bool {
     window.end > count
 }
 
+/// Resolve an isolated question as soon as its next piece is sealed. The
+/// release path still handles gaps, chains, model errors and growing windows.
+/// Keep the original indices and language votes just as redecode_seams does.
+pub(super) fn repair_pair(
+    pending: &mut Option<(usize, Vec<f32>)>,
+    texts: &mut [String],
+    spans: &[Range<usize>],
+    covered: usize,
+    audio: Vec<f32>,
+    decode: impl FnOnce(Vec<f32>) -> Option<crate::transcription::Heard>,
+) -> bool {
+    let previous = pending.take();
+    let Some(i) = texts.len().checked_sub(1) else {
+        return false;
+    };
+    if spans[i].end != covered || spans[i].len() != audio.len() {
+        return false;
+    }
+    if asks_at_seam(&texts[i]) {
+        if !texts[..i].iter().any(|text| asks_at_seam(text)) {
+            *pending = Some((covered, audio));
+        }
+        return false;
+    }
+    let Some((end, mut samples)) = previous else {
+        return false;
+    };
+    if i == 0
+        || spans[i - 1].end != end
+        || end != spans[i].start
+        || samples.len() + audio.len() > 35 * 16_000
+    {
+        return false;
+    }
+    samples.extend(audio);
+    let unheard = detector_heard_nothing(&samples);
+    let Some(heard) = decode(trim_leading_silence(trim_trailing_silence(samples))) else {
+        return false;
+    };
+    let text = drop_silence_phrase(unheard, heard.text);
+    if text.trim().is_empty() || asks_at_seam(&text) {
+        return false;
+    }
+    texts[i - 1] = text.trim().to_owned();
+    texts[i].clear();
+    true
+}
+
 impl Worker {
     /// Decodes each of `windows` again and returns the prefix transcripts to
     /// join and where the tail to decode now starts. A window that reaches

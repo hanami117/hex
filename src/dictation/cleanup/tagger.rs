@@ -24,7 +24,7 @@ use super::stage::Skip;
 pub(super) trait Runtime: Clone + Send + 'static {
     type Model;
     /// What one run reads.
-    type Input: Send + 'static;
+    type Input: PartialEq + Send + 'static;
     /// What one run answers.
     type Output: Send + 'static;
 
@@ -37,6 +37,17 @@ pub(super) trait Runtime: Clone + Send + 'static {
         input: &Self::Input,
         deadline: Instant,
     ) -> Result<Self::Output, String>;
+
+    /// Prepare speculative text on this worker, away from audio and ASR.
+    fn prepare_input(_input: &mut Self::Input) {}
+
+    /// Finish optional preview work only while no final score is waiting.
+    fn prepare_preview(_input: &Self::Input, output: Self::Output) -> Self::Output {
+        output
+    }
+
+    /// Drop any preview data after serving the real request.
+    fn clear_preview(_model: &Self::Model) {}
 
     /// How long a loaded model may sit unused before it is freed, when it
     /// may not stay loaded for good.
@@ -52,11 +63,17 @@ struct Request<R: Runtime> {
     reply: mpsc::Sender<Result<Vec<R::Output>, Skip>>,
 }
 
-/// The running thread: its inbox (a None job loads the model only) and
-/// whether its model is loaded.
+enum Job<R: Runtime> {
+    Warm,
+    Prefetch(R::Input),
+    Score(Request<R>),
+}
+
+/// The running thread: its inbox and whether its model is loaded.
 struct Thread<R: Runtime> {
-    jobs: mpsc::Sender<Option<Request<R>>>,
+    jobs: mpsc::Sender<Job<R>>,
     loaded: Arc<AtomicBool>,
+    pending_scores: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The one model and the thread it lives on.
@@ -91,7 +108,7 @@ impl<R: Runtime> Tagger<R> {
         deadline: Instant,
     ) -> Result<Vec<R::Output>, Skip> {
         let (reply, answer) = mpsc::channel();
-        self.send(Some(Request {
+        self.send(Job::Score(Request {
             inputs,
             asked: Instant::now(),
             deadline,
@@ -108,10 +125,30 @@ impl<R: Runtime> Tagger<R> {
         }
     }
 
+    /// Speculatively scores one candidate input on the tagger thread while the
+    /// dictation is still finalizing. Never blocks the caller, skips itself if
+    /// a real score request is waiting, and is reused only on exact input match.
+    #[cfg(not(test))]
+    pub(super) fn prefetch(&self, input: R::Input) {
+        let thread = self
+            .thread
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(running) = thread.as_ref() else {
+            return;
+        };
+        if !running.loaded.load(Ordering::Acquire)
+            || running.pending_scores.load(Ordering::Acquire) > 0
+        {
+            return;
+        }
+        let _ = running.jobs.send(Job::Prefetch(input));
+    }
+
     /// Loads the model in the background, so the next dictation finds it
     /// loaded.
     pub(super) fn warm(&self) {
-        let _ = self.send(None);
+        let _ = self.send(Job::Warm);
     }
 
     /// Ends the thread once it finishes what it is doing, which frees the
@@ -123,29 +160,46 @@ impl<R: Runtime> Tagger<R> {
             .take();
     }
 
-    fn send(&self, job: Option<Request<R>>) -> Result<(), Skip> {
+    fn send(&self, job: Job<R>) -> Result<(), Skip> {
+        let is_score = matches!(job, Job::Score(_));
         let mut thread = self
             .thread
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let job = match thread.as_ref() {
-            Some(running) => match running.jobs.send(job) {
-                Ok(()) => return Ok(()),
-                // The thread is gone: start another.
-                Err(mpsc::SendError(job)) => job,
-            },
+            Some(running) => {
+                if is_score {
+                    running.pending_scores.fetch_add(1, Ordering::AcqRel);
+                }
+                match running.jobs.send(job) {
+                    Ok(()) => return Ok(()),
+                    // The thread is gone: start another.
+                    Err(mpsc::SendError(job)) => {
+                        if is_score {
+                            running.pending_scores.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        job
+                    }
+                }
+            }
             None => job,
         };
         let (jobs, inbox) = mpsc::channel();
         let loaded = Arc::new(AtomicBool::new(false));
+        let pending_scores = Arc::new(std::sync::atomic::AtomicUsize::new(usize::from(is_score)));
         let runtime = self.runtime.clone();
         let marks = loaded.clone();
+        let pending = pending_scores.clone();
         std::thread::Builder::new()
             .name("hex-cleanup-tagger".into())
-            .spawn(move || serve(&runtime, &inbox, &marks))
+            .spawn(move || serve(&runtime, &inbox, &marks, &pending))
             .map_err(|error| Skip::Failed(format!("the cleanup model could not start: {error}")))?;
         let sent = jobs.send(job);
-        *thread = Some(Thread { jobs, loaded });
+        *thread = Some(Thread {
+            jobs,
+            loaded,
+            pending_scores,
+        });
         sent.map_err(|_| Skip::Failed("the cleanup model stopped".into()))
     }
 }
@@ -153,9 +207,17 @@ impl<R: Runtime> Tagger<R> {
 /// The tagger's thread: loads the model for the first job that needs it and
 /// answers each request in turn, until its tagger is released. A model left
 /// idle too long is freed, and the next job loads it again.
-fn serve<R: Runtime>(runtime: &R, inbox: &mpsc::Receiver<Option<Request<R>>>, loaded: &AtomicBool) {
+fn serve<R: Runtime>(
+    runtime: &R,
+    inbox: &mpsc::Receiver<Job<R>>,
+    loaded: &AtomicBool,
+    pending_scores: &std::sync::atomic::AtomicUsize,
+) {
+    #[cfg(target_os = "macos")]
+    crate::parakeet::prioritize_inference_thread();
     let mut model = None;
     let mut failed: Option<(Instant, Skip)> = None;
+    let mut prefetched: Option<(R::Input, R::Output)> = None;
     loop {
         let job = match runtime.idle().filter(|_| model.is_some()) {
             Some(idle) => match inbox.recv_timeout(idle) {
@@ -163,6 +225,7 @@ fn serve<R: Runtime>(runtime: &R, inbox: &mpsc::Receiver<Option<Request<R>>>, lo
                 Err(RecvTimeoutError::Timeout) => {
                     loaded.store(false, Ordering::Release);
                     model = None;
+                    prefetched = None;
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -172,12 +235,15 @@ fn serve<R: Runtime>(runtime: &R, inbox: &mpsc::Receiver<Option<Request<R>>>, lo
                 Err(mpsc::RecvError) => return,
             },
         };
+        if matches!(job, Job::Score(_)) {
+            pending_scores.fetch_sub(1, Ordering::AcqRel);
+        }
         if model.is_none() {
             if let Some((at, skip)) = &failed
-                && job.is_some()
+                && matches!(job, Job::Score(_))
                 && at.elapsed() < Duration::from_secs(2)
             {
-                if let Some(request) = job {
+                if let Job::Score(request) = job {
                     let _ = request.reply.send(Err(skip.clone()));
                 }
                 continue;
@@ -190,22 +256,61 @@ fn serve<R: Runtime>(runtime: &R, inbox: &mpsc::Receiver<Option<Request<R>>>, lo
                 }
                 Err(skip) => {
                     failed = Some((Instant::now(), skip.clone()));
-                    if let Some(request) = job {
+                    if let Job::Score(request) = job {
                         let _ = request.reply.send(Err(skip));
                     }
                     continue;
                 }
             }
         }
-        let (Some(model), Some(request)) = (&model, job) else {
+        let Some(model) = &model else {
             continue;
         };
+        let request = match job {
+            Job::Warm => continue,
+            Job::Prefetch(mut input) => {
+                if pending_scores.load(Ordering::Acquire) > 0 {
+                    continue;
+                }
+                R::prepare_input(&mut input);
+                if pending_scores.load(Ordering::Acquire) > 0
+                    || prefetched
+                        .as_ref()
+                        .is_some_and(|(cached, _)| *cached == input)
+                {
+                    continue;
+                }
+                let deadline = Instant::now() + Duration::from_millis(250);
+                if let Ok(output) = R::run_before(model, &input, deadline) {
+                    let output = if pending_scores.load(Ordering::Acquire) == 0
+                        && Instant::now() < deadline
+                    {
+                        R::prepare_preview(&input, output)
+                    } else {
+                        output
+                    };
+                    prefetched = Some((input, output));
+                }
+                continue;
+            }
+            Job::Score(request) => request,
+        };
+        let preview = prefetched.take();
         // Its dictation has pasted as heard: nothing reads this answer.
         if Instant::now() >= request.deadline {
+            R::clear_preview(model);
             tracing::info!(
                 waited_ms = request.asked.elapsed().as_millis() as u64,
                 "the cleanup model reached a dictation after its deadline"
             );
+            continue;
+        }
+        if request.inputs.len() == 1
+            && let Some((cached, output)) = preview
+            && cached == request.inputs[0]
+        {
+            R::clear_preview(model);
+            let _ = request.reply.send(Ok(vec![output]));
             continue;
         }
         let ran = Instant::now();
@@ -222,6 +327,7 @@ fn serve<R: Runtime>(runtime: &R, inbox: &mpsc::Receiver<Option<Request<R>>>, lo
                 Some(R::run_before(model, input, request.deadline))
             })
             .collect::<Result<Vec<_>, _>>();
+        R::clear_preview(model);
         if aborted_late || request.reply.send(scores.map_err(Skip::Failed)).is_err() {
             // The dictation stopped waiting: log what the late answer
             // really took, so a slow model shows as slow and not as capped.

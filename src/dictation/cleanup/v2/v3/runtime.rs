@@ -8,7 +8,14 @@ use super::{
 };
 use std::{path::Path, sync::Arc, time::Instant};
 
+struct ScoredWindow {
+    ids: Vec<i32>,
+    logits: Vec<Logits>,
+}
+
 pub(in crate::dictation::cleanup::v2) struct Runtime {
+    // Owned by the tagger thread. Only the previous preview can supply scores.
+    preview: std::cell::Cell<Vec<ScoredWindow>>,
     tokenizer: Bpe,
     pub config: Arc<Config>,
     #[cfg(target_os = "macos")]
@@ -53,27 +60,31 @@ impl Runtime {
         )
         .map_err(Skip::Failed)?;
         let loaded = Self {
+            preview: std::cell::Cell::default(),
             tokenizer,
             config: Arc::new(config),
             model,
         };
-        let words: Vec<_> = super::super::runtime::WARM_UP
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
+        let words: Vec<_> = super::super::runtime::WARM_UP.split_whitespace().collect();
         loaded
             .score(&words, Asr::Qwen3, false, None)
             .map_err(Skip::Failed)?;
         Ok(loaded)
     }
 
+    #[cfg(not(test))]
+    pub fn clear_preview(&self) {
+        self.preview.set(Vec::new());
+    }
+
     pub fn score(
         &self,
-        words: &[String],
+        words: &[&str],
         asr: Asr,
         casual: bool,
         deadline: Option<Instant>,
     ) -> Result<Vec<Logits>, String> {
+        let started = Instant::now();
         let prefix = if self.config.prefix_tokens {
             vec![
                 self.tokenizer.prefix_id(&format!("<asr:{}>", asr.name()))?,
@@ -92,22 +103,38 @@ impl Runtime {
             .min(if cfg!(target_os = "macos") { 512 } else { 256 });
         let mut logits = vec![Logits::default(); words.len()];
         let mut margins = vec![0; words.len()];
-        for window in self.tokenizer.overlapping(words, max, &prefix, 16) {
+        let windows = self.tokenizer.overlapping(words, max, &prefix, 16);
+        let tokenized = Instant::now();
+        let window_count = windows.len();
+        let mut reused = 0;
+        let mut previous = self.preview.take().into_iter();
+        let mut next = Vec::new();
+        // Only completed windows can survive an edit to the last phrase.
+        // Bound retained scores even for a very long recording.
+        let keep = windows.len().saturating_sub(1).min(16);
+        for (index, window) in windows.into_iter().enumerate() {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err("cleanup deadline expired".into());
             }
-            #[cfg(target_os = "macos")]
-            let heads = core_ml(&self.model, &window.input_ids)?;
-            #[cfg(not(target_os = "macos"))]
-            let heads = super::super::onnx::run_heads(
-                &self.model,
-                &window.input_ids,
-                &super::config::WIDTHS,
-            )?;
+            // Match all tokens, including style, recognizer and both overlaps.
+            let token_logits =
+                if let Some(hit) = previous.next().filter(|w| w.ids == window.input_ids) {
+                    reused += 1;
+                    hit.logits
+                } else {
+                    #[cfg(target_os = "macos")]
+                    let heads = core_ml(&self.model, &window.input_ids)?;
+                    #[cfg(not(target_os = "macos"))]
+                    let heads = super::super::onnx::run_heads(
+                        &self.model,
+                        &window.input_ids,
+                        &super::config::WIDTHS,
+                    )?;
+                    Logits::from_heads(&heads, window.input_ids.len())?
+                };
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err("cleanup deadline expired".into());
             }
-            let token_logits = Logits::from_heads(&heads, window.input_ids.len())?;
             for (local, &at) in window.first.iter().enumerate() {
                 let i = window.words.start + local;
                 let margin = local.min(window.first.len() - 1 - local) + 1;
@@ -116,10 +143,24 @@ impl Runtime {
                     margins[i] = margin;
                 }
             }
+            if deadline.is_some() && index < keep {
+                next.push(ScoredWindow {
+                    ids: window.input_ids,
+                    logits: token_logits,
+                });
+            }
         }
+        self.preview.set(next);
         if margins.contains(&0) {
             return Err("cleanup v3 missing atom scores".into());
         }
+        tracing::debug!(
+            windows = window_count,
+            reused,
+            tokenize_us = tokenized.duration_since(started).as_micros(),
+            score_us = tokenized.elapsed().as_micros(),
+            "cleanup window timing"
+        );
         Ok(logits)
     }
 }

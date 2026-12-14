@@ -137,12 +137,33 @@ private func copyHead(
     let classStride = scores.strides[2].intValue
     if scores.dataType == .float32 {
         scores.withUnsafeBufferPointer(ofType: Float.self) { buffer in
-            for row in 0..<length {
-                for column in 0..<classes {
-                    destination[row * classes + column] = buffer[row * rowStride + column * classStride]
+            if rowStride == classes && classStride == 1, let base = buffer.baseAddress {
+                destination.update(from: base, count: length * classes)
+            } else {
+                for row in 0..<length {
+                    for column in 0..<classes {
+                        destination[row * classes + column] = buffer[row * rowStride + column * classStride]
+                    }
                 }
             }
         }
+    } else if scores.dataType == .float16 {
+        #if arch(arm64)
+        scores.withUnsafeBufferPointer(ofType: Float16.self) { buffer in
+            for row in 0..<length {
+                for column in 0..<classes {
+                    destination[row * classes + column] = Float(buffer[row * rowStride + column * classStride])
+                }
+            }
+        }
+        #else
+        for row in 0..<length {
+            for column in 0..<classes {
+                let index: [NSNumber] = [0, NSNumber(value: row), NSNumber(value: column)]
+                destination[row * classes + column] = scores[index].floatValue
+            }
+        }
+        #endif
     } else {
         for row in 0..<length {
             for column in 0..<classes {

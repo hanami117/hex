@@ -11,18 +11,18 @@ mod media;
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use hound::{Sample, SampleFormat, WavReader, WavSpec, WavWriter};
 
 use crate::dictation::StreamingResampler;
 use crate::transcription::gguf_session::quiet_cut;
+use crate::transcription::models::TranscriptionSelection;
+use crate::transcription::service::file_batch_size;
 use crate::transcription::service::{AudioError, WavFormat, validate_wav_input, wav_format};
 
-/// 30 s at 16 kHz: the longest piece, the longest clip the local API runs
-/// on the running Hex's dictation engine's loaded copy when it holds the
-/// model, instead of its service loading a second copy.
+/// One quiet-cut piece of at most 30 s at 16 kHz.
 pub(crate) const PIECE_SAMPLES: usize = crate::transcription::service::SHARED_MAX_SAMPLES;
 /// Frames decoded per WAV read: 85 ms at 48 kHz, so a piece is cut near its
 /// end without holding much more than one piece.
@@ -78,6 +78,7 @@ enum Source {
         bits: u16,
     },
     Media(media::Media),
+    Upload(Option<Vec<u8>>),
 }
 
 impl std::fmt::Debug for Pieces {
@@ -170,6 +171,122 @@ impl Pieces {
         Ok(())
     }
 
+    /// The service can decode mono or stereo PCM16 directly. Both fit
+    /// the same upload budget as mono float, without a second conversion.
+    pub(crate) fn prepare_upload(
+        mut self,
+        selection: &TranscriptionSelection,
+    ) -> Result<Self, PieceError> {
+        let limit = file_batch_size(selection);
+        let reader = match self.source {
+            Source::Wav {
+                reader,
+                format: WavFormat::I16,
+                channels: 1 | 2,
+                bits: 16,
+            } if limit > 1
+                && self.rate == 16_000
+                && reader.duration() as usize <= limit * PIECE_SAMPLES =>
+            {
+                reader
+            }
+            _ => {
+                self.prepare_file(selection)?;
+                return Ok(self);
+            }
+        };
+        let frames = reader.duration();
+        let frame_bytes = 2 * u32::from(reader.spec().channels);
+        let mut wav = reader.spec().into_header_for_infinite_file();
+        let mut data = reader.into_inner();
+        // Hound leaves the cursor just after the data length. Check the
+        // container width too, since a 16-bit sample can have padding.
+        data.seek(SeekFrom::Current(-4)).map_err(PieceError::Io)?;
+        let mut length = [0; 4];
+        data.read_exact(&mut length)
+            .map_err(|_| PieceError::Incomplete)?;
+        if u32::from_le_bytes(length) != frame_bytes * frames {
+            return Err(PieceError::Incomplete);
+        }
+        let header = wav.len();
+        let total = header + (frame_bytes * frames) as usize;
+        wav[4..8].copy_from_slice(&((total - 8) as u32).to_le_bytes());
+        wav[header - 4..].copy_from_slice(&length);
+        wav.resize(total, 0);
+        data.read_exact(&mut wav[header..])
+            .map_err(|_| PieceError::Incomplete)?;
+        self.source = Source::Upload(Some(wav));
+        Ok(self)
+    }
+
+    pub(crate) fn next_upload(
+        &mut self,
+        selection: &TranscriptionSelection,
+    ) -> Result<Option<Vec<u8>>, PieceError> {
+        if let Source::Upload(wav) = &mut self.source {
+            return Ok(wav.take());
+        }
+        self.next_batch(selection, || false)?
+            .map(|samples| wav_bytes(&samples))
+            .transpose()
+    }
+
+    /// Keep a batch-sized 16 kHz WAV from the validation pass. Its samples
+    /// are already normalized and the service makes the same quiet cuts.
+    pub(crate) fn prepare_file(
+        &mut self,
+        selection: &TranscriptionSelection,
+    ) -> Result<(), PieceError> {
+        let limit = file_batch_size(selection);
+        if limit > 1
+            && self.rate == 16_000
+            && let Source::Wav {
+                reader,
+                channels,
+                format,
+                bits,
+            } = &mut self.source
+            && reader.duration() as usize <= limit * PIECE_SAMPLES
+        {
+            let frames = reader.duration() as usize;
+            let samples = read_frames(reader, *channels, frames, *format, *bits)
+                .map_err(|_| PieceError::Incomplete)?;
+            if samples.len() != frames {
+                return Err(PieceError::Incomplete);
+            }
+            self.first = Some(samples);
+            self.done = true;
+            return Ok(());
+        }
+        self.validate()
+    }
+
+    /// Compressed recordings and larger WAVs stay bounded even when the file
+    /// has no known duration. A batch always ends on an original piece boundary.
+    pub(crate) fn next_batch(
+        &mut self,
+        selection: &TranscriptionSelection,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, PieceError> {
+        if self.done
+            && let Some(samples) = self.first.take()
+        {
+            self.frames = samples.len() as u64;
+            return Ok(Some(samples));
+        }
+        let Some(mut samples) = self.next()? else {
+            return Ok(None);
+        };
+        for _ in 1..file_batch_size(selection) {
+            if cancelled() {
+                break;
+            }
+            let Some(piece) = self.next()? else { break };
+            samples.extend(piece);
+        }
+        Ok(Some(samples))
+    }
+
     /// The recording's length, when its header says.
     pub(crate) fn duration_ms(&self) -> Option<u64> {
         self.duration_ms
@@ -222,6 +339,7 @@ impl Pieces {
     fn read_block(&mut self) -> Result<Vec<f32>, PieceError> {
         let at_ms = self.position_ms();
         let block = match &mut self.source {
+            Source::Upload(_) => return Ok(Vec::new()),
             Source::Media(media) => media.read().map_err(|error| match error {
                 PieceError::Damaged { .. } => PieceError::Damaged { at_ms },
                 error => error,
@@ -282,7 +400,7 @@ impl PieceBuffer {
 /// `samples` as a 16 kHz mono 32-bit float WAV: what the local API takes for
 /// one piece, with no sample converted or dropped.
 pub(crate) fn wav_bytes(samples: &[f32]) -> Result<Vec<u8>, PieceError> {
-    let mut bytes = Cursor::new(Vec::new());
+    let mut bytes = Cursor::new(Vec::with_capacity(68 + size_of_val(samples)));
     {
         let spec = WavSpec {
             channels: 1,

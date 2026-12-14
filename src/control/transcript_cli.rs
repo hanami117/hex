@@ -269,6 +269,7 @@ fn history_output<'a>(
     let cutoff = retention.cutoff(now);
     let app = args.app.as_ref().map(|s| s.to_lowercase());
     let grep = args.grep.as_ref().map(|s| s.to_lowercase());
+    let mut scratch = String::new();
     let mut matching: Vec<_> = entries
         .iter()
         .filter(|entry| cutoff.is_none_or(|cutoff| entry.timestamp_ms >= cutoff))
@@ -283,8 +284,9 @@ fn history_output<'a>(
         })
         .filter(|entry| {
             grep.as_ref().is_none_or(|grep| {
-                entry.final_text.to_lowercase().contains(grep)
-                    || entry.raw_text.to_lowercase().contains(grep)
+                crate::history::field_contains(&entry.final_text, grep, &mut scratch)
+                    || (entry.final_text != entry.raw_text
+                        && crate::history::field_contains(&entry.raw_text, grep, &mut scratch))
             })
         })
         .collect();
@@ -297,7 +299,13 @@ fn history_output<'a>(
             .into_iter()
             .map(|(entry, hit)| (entry, Some(hit)))
             .collect(),
-        None => matching.into_iter().map(|entry| (entry, None)).collect(),
+        // One extra entry preserves the truncation signal without building
+        // a second full list for a small unranked page.
+        None => matching
+            .into_iter()
+            .take((args.limit as usize).saturating_add(1))
+            .map(|entry| (entry, None))
+            .collect(),
     };
     let truncated = ranked.len() > args.limit as usize;
     let entries = ranked

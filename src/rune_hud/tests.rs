@@ -926,7 +926,7 @@ fn a_recording_asks_again_only_when_its_frames_stop() {
 /// A HUD as `install` builds it, without its overlay: the state `handle`
 /// touches, and no GPU or Rune. `shown` is what `Hud::reveal` records once Rune
 /// took the show; a HUD with no overlay can't ask it.
-fn hud(shown: bool) -> Hud {
+pub(super) fn hud(shown: bool) -> Hud {
     let presence = if shown {
         HudPresence::Shown {
             #[cfg(target_os = "macos")]
@@ -939,6 +939,10 @@ fn hud(shown: bool) -> Hud {
     };
     Hud {
         model: IndicatorModel::new(dot_scope::lab(), Instant::now()),
+        #[cfg(target_os = "macos")]
+        pill: blood::Pill::default(),
+        #[cfg(target_os = "macos")]
+        inline: blood_route::Route::default(),
         classic: classic::ClassicModel::new(Instant::now()),
         in_classic: false,
         #[cfg(target_os = "macos")]

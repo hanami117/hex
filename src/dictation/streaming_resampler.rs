@@ -1,10 +1,41 @@
 //! Incremental resampling to Parakeet's 16 kHz for recordings too long to
 //! hold in memory.
 
-use rubato::{Fft, Resampler};
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, Indexing, Resampler};
 
-use super::{PARAKEET_SAMPLE_RATE, Recording, resample_chunk};
+use super::{PARAKEET_SAMPLE_RATE, Recording};
 use crate::audio::CaptureInstant;
+
+/// Write a complete block straight into its destination. Only the final
+/// partial block needs padding. The FFT can vary its output size per block.
+pub(super) fn append_block(resampler: &mut Fft<f32>, samples: &[f32], output: &mut Vec<f32>) {
+    let start = output.len();
+    let frames = resampler.output_frames_next();
+    output.resize(start + frames, 0.0);
+    let input = InterleavedSlice::new(samples, 1, samples.len()).expect("mono input fits");
+    let mut dest =
+        InterleavedSlice::new_mut(&mut output[start..], 1, frames).expect("mono output fits");
+    let (_, written) = resampler
+        .process_into_buffer(&input, &mut dest, None)
+        .expect("fixed-rate resampling must succeed");
+    output.truncate(start + written);
+}
+
+/// Resamples one mono chunk. A partial chunk is padded with silence, so an
+/// empty partial chunk flushes the resampler's delay.
+pub(super) fn flush_chunk(resampler: &mut Fft<f32>, samples: &[f32]) -> Vec<f32> {
+    let input =
+        InterleavedSlice::new(samples, 1, samples.len()).expect("mono chunk fits its slice");
+    let indexing = Indexing {
+        partial_len: Some(samples.len()),
+        ..Indexing::default()
+    };
+    resampler
+        .process(&input, Some(&indexing))
+        .expect("fixed-rate resampling must succeed")
+        .take_data()
+}
 
 /// Incremental [`resample_for_parakeet`] for long recordings that must not be
 /// held in memory. Output excludes the resampler delay, and the total length
@@ -44,7 +75,7 @@ impl StreamingResampler {
             self.input.extend_from_slice(&samples[..take]);
             samples = &samples[take..];
             if self.input.len() == Recording::CHUNK_SIZE {
-                output.extend(resample_chunk(resampler, &self.input, false));
+                append_block(resampler, &self.input, &mut output);
                 self.input.clear();
             }
         }
@@ -59,14 +90,14 @@ impl StreamingResampler {
         };
         let mut output = Vec::new();
         if !self.input.is_empty() {
-            let flushed = resample_chunk(&mut resampler, &self.input, true);
+            let flushed = flush_chunk(&mut resampler, &self.input);
             output.extend(self.trim_delay(flushed));
         }
         for _ in 0..8 {
             if self.produced >= expected {
                 break;
             }
-            let flushed = resample_chunk(&mut resampler, &[], true);
+            let flushed = flush_chunk(&mut resampler, &[]);
             output.extend(self.trim_delay(flushed));
         }
         let excess = self.produced.saturating_sub(expected);

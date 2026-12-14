@@ -95,34 +95,55 @@ impl<const N: usize> Crf<N> {
         })
     }
 
-    fn posteriors(&self, emissions: &[[f32; N]]) -> Option<Posteriors<N>> {
+    fn posteriors(&self, emissions: &[[f32; N]], first_edit: usize) -> Option<Posteriors<N>> {
         let n = emissions.len();
-        if n == 0 {
-            return None;
-        }
-        let mut alpha = vec![[NEG; N]; n];
-        alpha[0] = std::array::from_fn(|j| self.start[j] + f64::from(emissions[0][j]));
-        for t in 1..n {
-            alpha[t] = self.forward(&emissions[t], &alpha[t - 1], false);
-        }
-        let mut beta = vec![[NEG; N]; n];
-        beta[n - 1].copy_from_slice(&self.end);
-        for t in (0..n - 1).rev() {
-            beta[t] = std::array::from_fn(|i| {
-                lse((0..N)
-                    .map(|j| self.trans[i][j] + f64::from(emissions[t + 1][j]) + beta[t + 1][j]))
-            });
-        }
+        let forward = || {
+            let mut alpha = vec![[NEG; N]; n];
+            alpha[0] = std::array::from_fn(|j| self.start[j] + f64::from(emissions[0][j]));
+            for t in 1..n {
+                alpha[t] = self.forward(&emissions[t], &alpha[t - 1], false);
+            }
+            alpha
+        };
+        // Only an edit's last token reads beta. Stop once every candidate
+        // has its full right context, preserving the order of each sum.
+        let backward = || {
+            let mut beta = vec![[NEG; N]; n];
+            beta[n - 1].copy_from_slice(&self.end);
+            for t in (first_edit..n - 1).rev() {
+                beta[t] = std::array::from_fn(|i| {
+                    lse((0..N).map(|j| {
+                        self.trans[i][j] + f64::from(emissions[t + 1][j]) + beta[t + 1][j]
+                    }))
+                });
+            }
+            beta
+        };
+        // The two passes are independent. Only long suffixes justify a worker.
+        let (alpha, beta) = if n - first_edit >= 256 {
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, backward);
+                let alpha = forward();
+                let beta = match worker {
+                    Ok(handle) => handle.join().expect("cleanup backward pass"),
+                    Err(_) => backward(),
+                };
+                (alpha, beta)
+            })
+        } else {
+            (forward(), backward())
+        };
         let z = lse((0..N).map(|i| alpha[n - 1][i] + self.end[i]));
         z.is_finite().then_some(Posteriors { alpha, beta, z })
     }
 
     pub fn gated(&self, emissions: &[[f32; N]], floor: f64) -> Vec<usize> {
         let mut path = self.viterbi(emissions);
-        if path.is_empty() {
+        // The confidence gate can only turn an edit into a keep.
+        let Some(first_edit) = path.iter().position(|&state| state != 0) else {
             return path;
-        }
-        let Some(Posteriors { alpha, beta, z }) = self.posteriors(emissions) else {
+        };
+        let Some(Posteriors { alpha, beta, z }) = self.posteriors(emissions, first_edit) else {
             return vec![0; path.len()];
         };
         let n = path.len();
@@ -152,10 +173,11 @@ impl<const N: usize> Crf<N> {
     /// context outside `[a, b)`.
     pub fn gated_bio(&self, emissions: &[[f32; N]], floor: f64) -> Vec<usize> {
         let mut path = self.viterbi(emissions);
-        if path.is_empty() {
+        // The confidence gate can only turn an edit into a keep.
+        let Some(first_edit) = path.iter().position(|&state| state != 0) else {
             return path;
-        }
-        let Some(Posteriors { alpha, beta, z }) = self.posteriors(emissions) else {
+        };
+        let Some(Posteriors { alpha, beta, z }) = self.posteriors(emissions, first_edit) else {
             return vec![0; path.len()];
         };
         let n = path.len();

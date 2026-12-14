@@ -11,7 +11,7 @@ use crate::transcription::engine::Partial;
 
 /// `text` with the spaces Chinese and Japanese do not write removed.
 pub(crate) fn tidy(text: &str) -> String {
-    if !text.chars().any(is_spaceless) {
+    if text.is_ascii() || !text.chars().any(is_spaceless) {
         return text.to_string();
     }
     // Japanese writes 、 rather than ，, so a text with kana keeps its marks.
@@ -73,7 +73,7 @@ pub(crate) fn join_pieces<'a>(pieces: impl IntoIterator<Item = &'a str>) -> Stri
 /// only grows: a space it ends with after a Han or kana character waits for
 /// the text that follows before it is kept or dropped.
 pub(crate) fn tidy_partial(partial: Partial) -> Partial {
-    let cjk = |text: &str| text.chars().any(is_spaceless);
+    let cjk = |text: &str| !text.is_ascii() && text.chars().any(is_spaceless);
     if !cjk(&partial.stable) && !cjk(&partial.tentative) {
         return partial;
     }

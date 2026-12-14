@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use super::{
     CHUNK_GAP_TOLERANCE, PARAKEET_SAMPLE_RATE, Recording, STOP_TONE_MARGIN, TAIL_QUIET_FRAMES,
-    TAIL_SPEECH_FRAMES, TAIL_SPEECH_GAP_FRAMES, VOICE_HISTORY_FRAMES,
+    TAIL_SPEECH_FRAMES, TAIL_SPEECH_GAP_FRAMES, VOICE_HISTORY_FRAMES, samples_for,
 };
 use crate::audio::CaptureInstant;
 use crate::dictation::DictationCapture;
@@ -123,23 +123,58 @@ pub(super) struct VoiceTrack {
     flags: VecDeque<FrameLevel>,
     /// The frame index of `flags[0]`.
     first: usize,
+    /// Per-10 ms (`HALF_FRAME`) quiet flags evaluated against the same adaptive
+    /// floor, eliminating up to 20 ms of frame-alignment quantization waste on
+    /// `speech_end_release_tail` while preserving the full 80 ms quiet bound.
+    half_quiet: VecDeque<bool>,
+    first_half: usize,
 }
 
 impl VoiceTrack {
     pub(super) const FRAME: usize = crate::transcription::pause_segmenter::FRAME_SAMPLES;
+    const HALF_FRAME: usize = Self::FRAME / 2;
+
+    fn classify_half(
+        speech: &crate::transcription::pause_segmenter::SpeechFrames,
+        half: &[f32],
+    ) -> bool {
+        use crate::transcription::pause_segmenter::SpeechFrames;
+        if half.len() != Self::HALF_FRAME || !half.iter().all(|s| s.is_finite()) {
+            return false;
+        }
+        speech
+            .floor_db()
+            .is_some_and(|floor| SpeechFrames::quiet_at(SpeechFrames::level_db(half), floor))
+    }
+
+    fn push_half_quiet(&mut self, quiet: bool) {
+        self.half_quiet.push_back(quiet);
+        if self.half_quiet.len() > VOICE_HISTORY_FRAMES * 2 {
+            self.half_quiet.pop_front();
+            self.first_half += 1;
+        }
+    }
 
     pub(super) fn extend(&mut self, mut samples: &[f32]) {
         self.consumed += samples.len();
         while !samples.is_empty() {
-            let take = samples.len().min(Self::FRAME - self.frame.len());
+            let prev_len = self.frame.len();
+            let take = samples.len().min(Self::FRAME - prev_len);
             self.frame.extend_from_slice(&samples[..take]);
             samples = &samples[take..];
+            if prev_len < Self::HALF_FRAME && self.frame.len() >= Self::HALF_FRAME {
+                let q0 = Self::classify_half(&self.speech, &self.frame[..Self::HALF_FRAME]);
+                self.push_half_quiet(q0);
+            }
             if self.frame.len() == Self::FRAME {
                 let mut level = self.speech.classify(&self.frame);
                 // Invalid input is unknown, never evidence for an early stop.
                 level.quiet &= self.frame.iter().all(|sample| sample.is_finite());
                 self.heard_speech |= level.speech;
+                let q1 = level.quiet
+                    || Self::classify_half(&self.speech, &self.frame[Self::HALF_FRAME..]);
                 self.flags.push_back(level);
+                self.push_half_quiet(q1);
                 self.frame.clear();
                 if self.flags.len() > VOICE_HISTORY_FRAMES {
                     self.flags.pop_front();
@@ -147,6 +182,17 @@ impl VoiceTrack {
                 }
             }
         }
+    }
+
+    fn halves(&self) -> usize {
+        self.first_half + self.half_quiet.len()
+    }
+
+    fn is_half_quiet(&self, half: usize) -> bool {
+        half.checked_sub(self.first_half)
+            .and_then(|index| self.half_quiet.get(index))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Frames classified so far.
@@ -167,6 +213,24 @@ impl VoiceTrack {
             .checked_sub(self.first)
             .and_then(|index| self.flags.get(index))
             .is_some_and(|level| level.quiet)
+    }
+
+    /// Check audio beyond an already verified pause through key-up.
+    fn partial_frame_is_quiet(&self) -> bool {
+        use crate::transcription::pause_segmenter::SpeechFrames;
+        if self.frame.is_empty() || !self.frame.iter().all(|s| s.is_finite()) {
+            return false;
+        }
+        let Some(floor) = self.speech.floor_db() else {
+            return false;
+        };
+        if self.frame.len() < Self::HALF_FRAME {
+            // A mean taken over a few samples can hide even a loud click.
+            // Require every sample to be quiet, without subtracting DC.
+            let peak = self.frame.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+            return SpeechFrames::quiet_at(20.0 * peak.max(1e-9).log10(), floor);
+        }
+        SpeechFrames::quiet_at(SpeechFrames::level_db(&self.frame), floor)
     }
 
     /// Whether speech runs up to frame `end` (exclusive): its last speech
@@ -231,6 +295,9 @@ impl DictationCapture {
         if let Some(tail) = recording.quiet_release_tail(ended_at, through) {
             return ReleaseTail::Through(tail);
         }
+        if self.quiet_resampler_tail(recording, ended_at, through) {
+            return ReleaseTail::Through(Duration::ZERO);
+        }
         if let Some(tail) = recording.speech_end_release_tail(ended_at, through) {
             return ReleaseTail::Through(tail);
         }
@@ -276,6 +343,49 @@ impl DictationCapture {
             None => ReleaseTail::Waiting { growing: true },
         }
     }
+    // A 10 ms FFT can still be buffering the end of a completed pause.
+    // Check the original mic samples through release instead of waiting for
+    // another callback. The normal finish still flushes the entire filter.
+    fn quiet_resampler_tail(
+        &self,
+        recording: &Recording,
+        ended_at: CaptureInstant,
+        through: CaptureInstant,
+    ) -> bool {
+        if through < ended_at
+            || self.ring_captured_through != Some(through)
+            || recording.resampler.is_none()
+            || !recording
+                .pause_chunks
+                .as_ref()
+                .is_some_and(|c| c.speculating())
+            || !recording.voice.heard_speech
+            || recording.max_chunk_gap > CHUNK_GAP_TOLERANCE
+            || ended_at.duration_since(recording.started_at) < MINIMUM_QUIET_CREDIT
+        {
+            return false;
+        }
+        let frames = recording.voice.frames();
+        let rate = recording.source_rate as usize;
+        let verified = frames * rate / 50;
+        let buffered = recording.source_samples.saturating_sub(verified);
+        let release = recording.pre_press + ended_at.duration_since(recording.started_at);
+        if frames < 4
+            || recording.source_samples < samples_for(release, recording.source_rate)
+            || buffered == 0
+            || buffered > rate / 25
+            || buffered > self.ring.len()
+            || !(frames - 4..frames).all(|i| recording.voice.is_quiet(i))
+        {
+            return false;
+        }
+        // A peak below -70 dBFS is quiet even on the most sensitive input.
+        self.ring
+            .iter()
+            .rev()
+            .take(buffered)
+            .all(|s| s.abs() <= 0.0003)
+    }
 }
 
 impl Recording {
@@ -306,26 +416,19 @@ impl Recording {
         if !nano && quiet < QUIET_BEFORE_RELEASE {
             return None;
         }
-        let silence = Duration::from_secs_f64(
-            (quiet * VoiceTrack::FRAME) as f64 / f64::from(PARAKEET_SAMPLE_RATE),
-        );
-        // On Mac, Nano can already be decoding the final word. Four
-        // confirmed quiet frames are enough once key-up confirms the end;
-        // without them, fresh audio still has to complete the pause. Any
-        // speech after release takes the full tail path.
-        let required = if nano {
-            Duration::from_millis(80)
+        // Nano needs four complete quiet frames. Measure from the start
+        // of the verified pause, including the part of the current frame
+        // before key-up. The checks below still require audio all the way
+        // through the boundary, or through key-up for a longer pause.
+        let tail = if nano {
+            self.after(ended_at, release + 4usize.saturating_sub(quiet))
         } else {
+            let silence = Duration::from_secs_f64(
+                (quiet * VoiceTrack::FRAME) as f64 / f64::from(PARAKEET_SAMPLE_RATE),
+            );
             POST_RELEASE_TAIL
-        };
-        // After a complete verified pause there is nothing left to wait
-        // for: key-up is the end signal, and the speculative decoder is
-        // already running. Still verify every frame through key-up,
-        // including any partially covered frame.
-        let tail = if nano && silence >= required {
-            Duration::ZERO
-        } else {
-            required.saturating_sub(silence).max(MIN_RELEASE_TAIL)
+                .saturating_sub(silence)
+                .max(MIN_RELEASE_TAIL)
         };
         if through < ended_at + tail {
             return None;
@@ -335,21 +438,32 @@ impl Recording {
         let boundary = self.frame_at(ended_at + tail);
         let exact = self.pre_press + ended_at.duration_since(self.started_at) + tail
             == Duration::from_millis(boundary as u64 * 20)
-            && self
-                .pause_chunks
-                .as_ref()
-                .is_some_and(|chunks| chunks.fast_english_nano());
+            && nano;
         let end = boundary + usize::from(!exact);
-        if end > self.voice.frames() || !(release..end).all(|frame| self.voice.is_quiet(frame)) {
+        let complete = end.min(self.voice.frames());
+        if !(release..complete).all(|frame| self.voice.is_quiet(frame)) {
+            return None;
+        }
+        // A resampler may lag the input clock. Accept a partial frame only
+        // when it actually covers the deadline and is itself confirmed quiet.
+        if end > complete
+            && !(nano
+                && end == complete + 1
+                && (quiet >= 4 || self.voice.frame.len() >= VoiceTrack::HALF_FRAME)
+                && self.voice.consumed
+                    >= samples_for(
+                        self.pre_press + ended_at.duration_since(self.started_at) + tail,
+                        PARAKEET_SAMPLE_RATE,
+                    )
+                && self.voice.partial_frame_is_quiet())
+        {
             return None;
         }
         Some(tail)
     }
 
-    /// Nano's key-up is already an explicit end signal, so speech continuing
-    /// into the tail only needs enough quiet to prove it ended. Four strict
-    /// quiet frames (80 ms) match the release chunker's pause; anything
-    /// louder or ambiguous keeps the ordinary tail path.
+    /// If the pause starts between 20 ms boundaries or speech continues
+    /// after key-up, confirm the same 80 ms of quiet in 10 ms steps.
     fn speech_end_release_tail(
         &self,
         ended_at: CaptureInstant,
@@ -361,17 +475,30 @@ impl Recording {
         {
             return None;
         }
-        let release = self.frame_at(ended_at);
-        let heard = self.voice.frames();
+        // Check 8 consecutive quiet 10 ms half-frames (= exact 80 ms) so
+        // 450 ms pre-roll / 20 ms frame misalignment never adds an extra 10-20 ms.
+        let clip_ns = (self.pre_press + ended_at.duration_since(self.started_at)).as_nanos();
+        let release_half = (clip_ns / 10_000_000) as usize;
+        let heard_halves = self.voice.halves();
         let mut quiet = 0;
-        for frame in release..heard {
-            if self.voice.is_quiet(frame) {
+        // At most seven earlier halves can count. The eighth must cover
+        // key-up or later, and any new speech resets the entire run.
+        let first = if ended_at.duration_since(self.started_at) >= MINIMUM_QUIET_CREDIT {
+            release_half.saturating_sub(7)
+        } else {
+            release_half
+        };
+        for half in first..heard_halves {
+            if self.voice.is_half_quiet(half) {
                 quiet += 1;
             } else {
                 quiet = 0;
             }
-            if quiet == 4 {
-                let tail = self.after(ended_at, frame + 1).max(MIN_RELEASE_TAIL);
+            if quiet == 8 {
+                let end_ms = (half as u64 + 1) * 10;
+                let end_at =
+                    self.started_at + Duration::from_millis(end_ms).saturating_sub(self.pre_press);
+                let tail = end_at.duration_since(ended_at);
                 return (through >= ended_at + tail).then_some(tail);
             }
         }

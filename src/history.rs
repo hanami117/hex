@@ -212,13 +212,14 @@ impl HistoryEntry {
 
 /// `field.to_lowercase().contains(needle)`, lowercasing an ASCII field
 /// into `scratch` instead of a new string.
-fn field_contains(field: &str, needle: &str, scratch: &mut String) -> bool {
+pub(crate) fn field_contains(field: &str, needle: &str, scratch: &mut String) -> bool {
     if field.is_ascii() {
-        if field.len() < needle.len() {
+        if field.len() < needle.len() || !needle.is_ascii() {
             return false;
         }
         scratch.clear();
-        scratch.extend(field.chars().map(|c| c.to_ascii_lowercase()));
+        scratch.push_str(field);
+        scratch.make_ascii_lowercase();
         scratch.contains(needle)
     } else {
         field.to_lowercase().contains(needle)

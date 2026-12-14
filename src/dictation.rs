@@ -65,8 +65,8 @@ use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Indexing, Resampler, WindowFunction};
+use rubato::{Fft, FixedSync, Resampler, WindowFunction};
+use streaming_resampler::{append_block, flush_chunk};
 
 use crate::audio::CaptureInstant;
 use crate::transcription::engine::{LiveStream, Partial, PauseChunks, TranscriptionEngine};
@@ -404,7 +404,20 @@ impl DictationClip {
     /// quietly, with no tone or note; the log has the measured level, noise
     /// floor, relative threshold, and run length.
     pub fn is_near_silent(&self) -> bool {
-        let gate = LevelGate::measure(self.released());
+        // A loud enough window plus confirmed speech proves both gates pass.
+        let released = self.released();
+        if window_levels_dbfs(released)
+            .take(8 * PARAKEET_SAMPLE_RATE as usize / SILENCE_WINDOW_SAMPLES)
+            .any(|level| level >= SILENCE_THRESHOLD_DBFS)
+            && (self
+                .pause_chunks
+                .as_ref()
+                .is_some_and(|chunks| chunks.confirmed_speech(released.len()))
+                || crate::transcription::speech_detector::confirmed_prefix(released))
+        {
+            return false;
+        }
+        let gate = LevelGate::measure(released);
         let level_dbfs = gate.loudest_dbfs;
         if !gate.passes() {
             let evidence = self.silence_evidence();
@@ -638,13 +651,12 @@ fn loudest_window_dbfs(samples: &[f32]) -> f32 {
     window_levels_dbfs(samples).fold(SILENCE_LEVEL_FLOOR_DBFS, f32::max)
 }
 
+pub(crate) fn minimum_parakeet_samples() -> usize {
+    samples_for(MINIMUM_PARAKEET_DURATION, PARAKEET_SAMPLE_RATE)
+}
+
 pub(crate) fn pad_for_parakeet(samples: &mut Vec<f32>) {
-    samples.resize(
-        samples
-            .len()
-            .max(samples_for(MINIMUM_PARAKEET_DURATION, PARAKEET_SAMPLE_RATE)),
-        0.0,
-    );
+    samples.resize(samples.len().max(minimum_parakeet_samples()), 0.0);
 }
 
 pub fn resample_for_parakeet(samples: &[f32], source_rate: u32) -> Vec<f32> {
@@ -686,6 +698,7 @@ struct Recording {
     press_lead_ms: Option<i64>,
     max_chunk_gap: Duration,
     input_buffer: Vec<f32>,
+    delay_remaining: usize,
     resampler: Option<Fft<f32>>,
     stream: Option<LiveStream>,
     pause_chunks: Option<Box<PauseChunks>>,
@@ -736,8 +749,8 @@ impl Recording {
         // An exact 10 ms input block avoids buffering a second block
         // when the FFT rounds a 1024-sample request up to a whole ratio.
         let fast = cfg!(target_os = "macos")
-            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
-            && crate::labs::nano_cpu(crate::app_settings::transcription_selection().1.model);
+            && crate::app_settings::transcription_selection().1.model
+                == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano;
         #[cfg(test)]
         let fast = (fast || std::env::var("HEX_BENCH_FAST").as_deref() == Ok("1"))
             && std::env::var_os("HEX_BENCH_BASELINE").is_none();
@@ -789,6 +802,7 @@ impl Recording {
             press_lead_ms: None,
             max_chunk_gap: Duration::ZERO,
             input_buffer: Vec::with_capacity(block),
+            delay_remaining: resampler.as_ref().map_or(0, Fft::output_delay),
             resampler,
             stream: None,
             pause_chunks: None,
@@ -826,25 +840,35 @@ impl Recording {
         let mut samples = &samples[..accepted];
         self.source_samples += accepted;
         if let Some(resampler) = &mut self.resampler {
-            let max_buf = MAX_RECORDING_SAMPLES + resampler.output_delay();
             let block = resampler.input_frames_next();
             while !samples.is_empty() {
-                let take = samples.len().min(block - self.input_buffer.len());
-                self.input_buffer.extend_from_slice(&samples[..take]);
-                samples = &samples[take..];
-                if self.input_buffer.len() == block {
-                    let out = resample_chunk(resampler, &self.input_buffer, false);
-                    let room = max_buf.saturating_sub(self.samples.len());
-                    self.samples.extend_from_slice(&out[..out.len().min(room)]);
+                let start = self.samples.len();
+                if self.input_buffer.is_empty() && samples.len() >= block {
+                    append_block(resampler, &samples[..block], &mut self.samples);
+                    samples = &samples[block..];
+                } else {
+                    let take = samples.len().min(block - self.input_buffer.len());
+                    self.input_buffer.extend_from_slice(&samples[..take]);
+                    samples = &samples[take..];
+                    if self.input_buffer.len() < block {
+                        break;
+                    }
+                    append_block(resampler, &self.input_buffer, &mut self.samples);
                     self.input_buffer.clear();
                 }
+                if self.delay_remaining != 0 {
+                    let skip = self.delay_remaining.min(self.samples.len() - start);
+                    self.delay_remaining -= skip;
+                    self.samples.drain(start..start + skip);
+                }
+                self.samples.truncate(MAX_RECORDING_SAMPLES);
             }
         } else {
             let room = MAX_RECORDING_SAMPLES.saturating_sub(self.samples.len());
             self.samples
                 .extend_from_slice(&samples[..samples.len().min(room)]);
         }
-        if self.source_samples >= max_source || self.recorded_samples() >= MAX_RECORDING_SAMPLES {
+        if self.source_samples >= max_source || self.samples.len() >= MAX_RECORDING_SAMPLES {
             self.limit_reached = true;
         }
         accepted
@@ -872,16 +896,8 @@ impl Recording {
     /// Classifies the 16 kHz audio the voice track has not seen, in
     /// final-clip coordinates.
     fn track_voice(&mut self) {
-        let delay = self.resampler.as_ref().map_or(0, Fft::output_delay);
-        let recorded = &self.samples[delay.min(self.samples.len())..];
-        let fresh = &recorded[self.voice.consumed.min(recorded.len())..];
-        self.voice.extend(fresh);
-    }
-
-    /// Clip samples recorded so far, past the resampler's output delay.
-    fn recorded_samples(&self) -> usize {
-        let delay = self.resampler.as_ref().map_or(0, Fft::output_delay);
-        self.samples.len().saturating_sub(delay)
+        self.voice
+            .extend(&self.samples[self.voice.consumed.min(self.samples.len())..]);
     }
 
     /// Counts this recording as intentional, starting the environment that
@@ -920,7 +936,7 @@ impl Recording {
     /// should now ignore, or `None` when the report does not move it.
     fn note_suppression_through(&mut self, at: CaptureInstant) -> Option<usize> {
         let through =
-            opening_head::effective_through(self.recorded_samples(), self.recorded_through, at);
+            opening_head::effective_through(self.samples.len(), self.recorded_through, at);
         if through <= self.output_suppression_through {
             return None;
         }
@@ -953,8 +969,7 @@ impl Recording {
     /// resampler delay), and never past the clip a finish will keep: the limit
     /// is in those same coordinates.
     fn feed_stream(&mut self) {
-        let delay = self.resampler.as_ref().map_or(0, Fft::output_delay);
-        let recorded = &self.samples[delay.min(self.samples.len())..];
+        let recorded = &self.samples;
         let available = self
             .feed_limit
             .map_or(recorded.len(), |limit| limit.min(recorded.len()));
@@ -982,14 +997,14 @@ impl Recording {
                 .min(MAX_RECORDING_SAMPLES);
             if !self.input_buffer.is_empty() {
                 self.samples
-                    .extend(resample_chunk(resampler, &self.input_buffer, true));
+                    .extend(flush_chunk(resampler, &self.input_buffer));
             }
-            let output_delay = resampler.output_delay();
+            let output_delay = self.delay_remaining;
             for _ in 0..8 {
                 if self.samples.len() >= expected_samples + output_delay {
                     break;
                 }
-                self.samples.extend(resample_chunk(resampler, &[], true));
+                self.samples.extend(flush_chunk(resampler, &[]));
             }
             self.samples.drain(..output_delay.min(self.samples.len()));
             self.samples.truncate(expected_samples);
@@ -999,21 +1014,6 @@ impl Recording {
         }
         self.samples
     }
-}
-
-/// Resamples one mono chunk. A partial chunk is padded with silence, so an
-/// empty partial chunk flushes the resampler's delay.
-fn resample_chunk(resampler: &mut Fft<f32>, samples: &[f32], partial: bool) -> Vec<f32> {
-    let input =
-        InterleavedSlice::new(samples, 1, samples.len()).expect("mono chunk fits its slice");
-    let indexing = partial.then(|| Indexing {
-        partial_len: Some(samples.len()),
-        ..Indexing::default()
-    });
-    resampler
-        .process(&input, indexing.as_ref())
-        .expect("fixed-rate resampling must succeed")
-        .take_data()
 }
 
 impl DictationCapture {
@@ -1305,8 +1305,7 @@ impl DictationCapture {
         let Some(recording) = &self.recording else {
             return &[];
         };
-        let delay = recording.resampler.as_ref().map_or(0, Fft::output_delay);
-        let available = &recording.samples[delay.min(recording.samples.len())..];
+        let available = &recording.samples;
         &available[start.min(available.len())..]
     }
 
@@ -1395,10 +1394,10 @@ impl DictationCapture {
         recording.show_live_text = recording.stream.is_some() && show;
         if recording.stream.is_none() {
             recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
-            if cfg!(target_os = "macos")
-                && show
+            // Nano can preview the unsealed audio with either pause policy.
+            if show
                 && let Some(chunks) = &mut recording.pause_chunks
-                && chunks.fast_english_nano()
+                && chunks.speculating()
             {
                 chunks.enable_preview();
                 recording.show_live_text = true;
@@ -1489,12 +1488,10 @@ impl DictationCapture {
         // Nano can inspect the tail while the owner is still draining it,
         // including a word that continues past the base tail. This grants
         // no extra capture time. take_usable rejects cuts beyond the clip.
-        let delay = recording.resampler.as_ref().map_or(0, Fft::output_delay);
-        let recorded = &recording.samples[delay.min(recording.samples.len())..];
         let lookahead = if recording
             .pause_chunks
             .as_deref_mut()
-            .is_some_and(|chunks| chunks.prepare_release(recorded))
+            .is_some_and(|chunks| chunks.prepare_release(&recording.samples))
         {
             if tail == POST_RELEASE_TAIL {
                 MAX_RELEASE_TAIL
@@ -1521,7 +1518,7 @@ impl DictationCapture {
         };
 
         let stream = recording.stream.take();
-        let pause_chunks = recording.pause_chunks.take();
+        let mut pause_chunks = recording.pause_chunks.take();
         let kept_tail = recording
             .recorded_through
             .and_then(|through| through.checked_duration_since(ended_at))
@@ -1538,6 +1535,9 @@ impl DictationCapture {
         #[cfg(target_os = "macos")]
         let capture = recording.capture.take();
         let samples = recording.finish(Some(ended_at + tail));
+        if let Some(chunks) = pause_chunks.as_deref_mut() {
+            chunks.claim_release_preview(&samples);
+        }
         Finish::Transcribe(DictationClip {
             tail_samples: samples_for(kept_tail, PARAKEET_SAMPLE_RATE).min(samples.len()),
             press_samples: samples_for(pre_press, PARAKEET_SAMPLE_RATE).min(samples.len()),

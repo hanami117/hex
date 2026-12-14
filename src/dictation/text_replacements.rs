@@ -2,6 +2,8 @@ use std::sync::OnceLock;
 
 use regex::{Regex, RegexBuilder};
 
+use super::vocabulary::VocabularyEntry;
+
 /// One configured phrase and the text that replaces it.
 #[derive(Clone, Debug, Default, serde::Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(default)]
@@ -27,7 +29,7 @@ struct Candidate {
 
 #[derive(Clone, Default)]
 pub(crate) struct ReplacementSet {
-    rules: Vec<CompiledRule>,
+    rules: std::sync::Arc<[CompiledRule]>,
 }
 
 impl ReplacementSet {
@@ -44,29 +46,57 @@ impl ReplacementSet {
     /// slice), so a replacement rule cannot rewrite a protected term or
     /// change its casing. Protection comes before the replacement rules, so
     /// it also wins a tie.
-    pub(crate) fn protecting(mut self, phrases: &[&str]) -> Self {
-        let mut protection = phrases
+    pub(crate) fn protecting(self, phrases: &[&str]) -> Self {
+        let rules = phrases
             .iter()
             .filter_map(|phrase| compile(phrase, "", true))
-            .collect::<Vec<_>>();
-        protection.append(&mut self.rules);
-        self.rules = protection;
-        self
+            .chain(self.rules.iter().cloned())
+            .collect();
+        Self { rules }
+    }
+
+    /// Only the outputs actually written in this dictation take precedence
+    /// over saved spellings. A configured but unused shortcut has no effect.
+    pub(crate) fn apply_with(&self, mode: &Self, text: String) -> (String, Vec<VocabularyEntry>) {
+        let mut written = Vec::new();
+        let text = self.replace_owned(text, &mut written);
+        let text = mode.replace_owned(text, &mut written);
+        written.retain(|entry| text.contains(&entry.term));
+        (text, written)
+    }
+
+    fn replace_owned(&self, text: String, written: &mut Vec<VocabularyEntry>) -> String {
+        self.changed(&text, |output| {
+            if !written.iter().any(|e| e.term == output) {
+                written.push(VocabularyEntry {
+                    term: output.to_owned(),
+                    sounds_like: Vec::new(),
+                });
+            }
+        })
+        .unwrap_or(text)
     }
 
     pub(crate) fn replace(&self, text: &str) -> String {
-        let mut candidates = self
-            .rules
-            .iter()
-            .enumerate()
-            .flat_map(|(rule, replacement)| {
-                phrase_matches(&replacement.matcher, text).map(move |(start, end)| Candidate {
-                    start,
-                    end,
-                    rule,
-                })
-            })
-            .collect::<Vec<_>>();
+        self.changed(text, |_| {})
+            .unwrap_or_else(|| text.to_owned())
+    }
+
+    fn changed(&self, text: &str, mut wrote: impl FnMut(&str)) -> Option<String> {
+        // Most partials contain no alias. Look for a real edit before
+        // scanning the much longer list of protected dictionary terms.
+        let mut candidates = Vec::new();
+        for (rule, replacement) in self.rules.iter().enumerate().rev() {
+            if replacement.protected && candidates.is_empty() {
+                return None;
+            }
+            for (start, end) in phrase_matches(&replacement.matcher, text) {
+                candidates.push(Candidate { start, end, rule });
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
         candidates.sort_by(|left, right| {
             (right.end - right.start)
                 .cmp(&(left.end - left.start))
@@ -83,8 +113,8 @@ impl ReplacementSet {
             }
             selected.push(candidate);
         }
-        if selected.is_empty() {
-            return text.into();
+        if selected.iter().all(|c| self.rules[c.rule].protected) {
+            return None;
         }
         selected.sort_by_key(|candidate| candidate.start);
 
@@ -108,6 +138,7 @@ impl ReplacementSet {
             }
             let replacement = &rule.output;
             if !replacement.is_empty() {
+                wrote(replacement);
                 push_segment(&mut output, replacement, &mut capitalize_next);
                 cursor = candidate.end;
                 continue;
@@ -159,7 +190,7 @@ impl ReplacementSet {
         if cursor < text.len() {
             push_segment(&mut output, &text[cursor..], &mut capitalize_next);
         }
-        output
+        Some(output)
     }
 }
 
@@ -170,7 +201,20 @@ fn compile(phrase: &str, output: &str, protected: bool) -> Option<CompiledRule> 
     if phrase.is_empty() {
         return None;
     }
-    RegexBuilder::new(&regex::escape(phrase))
+    // ASR varies spacing and apostrophe shape. Keep line breaks and all
+    // other punctuation literal, including metacharacters in code names.
+    let mut pattern = String::new();
+    for (index, part) in phrase
+        .split([' ', '\t'])
+        .filter(|p| !p.is_empty())
+        .enumerate()
+    {
+        if index != 0 {
+            pattern.push_str(r"[ \t]+");
+        }
+        pattern.push_str(&regex::escape(part).replace(['\'', '’'], "['’]"));
+    }
+    RegexBuilder::new(&pattern)
         .case_insensitive(true)
         .unicode(true)
         .build()
@@ -251,7 +295,8 @@ fn phrase_boundary(text: &str, start: usize, end: usize) -> bool {
 }
 
 fn word_character(character: char) -> bool {
-    space_delimited_script(character) && (character.is_alphanumeric() || character == '_')
+    (character.is_alphanumeric() || character == '_')
+        && (character.is_ascii() || space_delimited_script(character))
 }
 
 /// Scripts that do not put spaces between words, or attach particles to the

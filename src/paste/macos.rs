@@ -89,7 +89,7 @@ enum Typing {
 pub(super) type ClipboardRestore = SharedClipboardRestore<ClipboardSnapshot, isize>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ClipboardSnapshot {
+pub(crate) struct ClipboardSnapshot {
     pub(super) items: Vec<Vec<ClipboardFlavor>>,
 }
 
@@ -213,6 +213,9 @@ impl Paster {
     }
 
     pub fn prepare(&mut self) {
+        // Scan the current bundle while recording. Delivery checks the
+        // frontmost app again and only reuses a matching PID and path.
+        let _ = typing_for_frontmost();
         let change_count = self.clipboard.changeCount();
         if self
             .prepared_clipboard
@@ -307,8 +310,8 @@ impl Paster {
         // Paste Last rechecks the app and field it captured, so a new focus
         // never receives an older dictation or capture.
         let focused = || target.is_none_or(|check| check());
-        let bundle_id = crate::dictation::context::frontmost_bundle_id();
-        match typing_for_frontmost(bundle_id.as_deref()) {
+        let (bundle_id, typing) = typing_for_frontmost();
+        match typing {
             Some(_) if target.is_some() && text.contains(['\r', '\n']) => {
                 return Err(eyre!(
                     "this app requires typing; Paste Last cannot type line breaks"
@@ -464,11 +467,10 @@ impl Paster {
                 None
             } else {
                 let inserted_change_count = self.clipboard.changeCount();
-                // A lazy paste nobody reads is written out as the text itself,
-                // so the restore thread keeps its own copy.
+                // The supplier and fallback writer share the same text.
                 Some((
                     restore.register(previous, previous_change_count, inserted_change_count),
-                    lazy.map(|lazy| (lazy, text.to_owned())),
+                    lazy,
                 ))
             }
         };
@@ -492,7 +494,7 @@ impl Paster {
                 thread::spawn(move || {
                     thread::sleep(CLIPBOARD_RESTORE_DELAY);
                     let after = after_paste(posted, lazy.is_some(), || {
-                        lazy.as_ref().is_some_and(|(paste, _)| {
+                        lazy.as_ref().is_some_and(|paste| {
                             promise::await_read(
                                 &paste.asked,
                                 deadline,
@@ -512,14 +514,15 @@ impl Paster {
                         RestoreDecision::Restore(previous) => {
                             let pb = clipboard.unwrap_or_else(NSPasteboard::generalPasteboard);
                             match (after, &lazy) {
-                                (AfterPaste::KeepDictation, Some((_, text))) => {
+                                (AfterPaste::KeepDictation, Some(paste)) => {
                                     // Written out, not left lazy: the text then
                                     // outlives Hex, and the next paste snapshots
                                     // it without asking Hex's main thread.
                                     tracing::warn!(
                                         "nothing read the paste; left the dictation on the clipboard"
                                     );
-                                    if let Err(error) = write_clipboard_text(&pb, text, true) {
+                                    if let Err(error) = write_clipboard_text(&pb, &paste.text, true)
+                                    {
                                         tracing::warn!(%error, "could not leave the dictation on the clipboard");
                                     }
                                 }
@@ -536,7 +539,7 @@ impl Paster {
                         // newer lazy paste replaces this supplier itself.
                         RestoreDecision::Superseded | RestoreDecision::NothingToRestore => false,
                     };
-                    if ours_is_gone && let Some((paste, _)) = &lazy {
+                    if ours_is_gone && let Some(paste) = &lazy {
                         paste.release();
                     }
                 });
@@ -548,11 +551,20 @@ impl Paster {
 /// How this paste inserts the text, or `None` for a clipboard paste. The
 /// bundle identifier decides first, so a remote desktop client never pays for
 /// the Chromium check; every other app keeps it.
-fn typing_for_frontmost(bundle_id: Option<&str>) -> Option<Typing> {
-    if bundle_id.is_some_and(|id| gets_typed_text(id, crate::labs::horizon_typing())) {
-        return Some(Typing::Paced);
-    }
-    chromium::frontmost_has_clipboard_race().then_some(Typing::Burst)
+fn typing_for_frontmost() -> (Option<String>, Option<Typing>) {
+    let Some(app) = crate::dictation::context::frontmost_paste_app() else {
+        return (None, None);
+    };
+    let typing = if app
+        .bundle_id
+        .as_deref()
+        .is_some_and(|id| gets_typed_text(id, crate::labs::horizon_typing()))
+    {
+        Some(Typing::Paced)
+    } else {
+        chromium::app_has_clipboard_race(&app).then_some(Typing::Burst)
+    };
+    (app.bundle_id, typing)
 }
 
 /// Whether the app in front is a remote desktop client that gets typed text.
@@ -625,7 +637,7 @@ fn complete_paste(
     posted
 }
 
-pub(super) fn capture_clipboard(clipboard: &NSPasteboard) -> Result<ClipboardSnapshot> {
+pub(crate) fn capture_clipboard(clipboard: &NSPasteboard) -> Result<ClipboardSnapshot> {
     let capture_started = Instant::now();
     let pasteboard = create_pasteboard(&clipboard.name())?;
     unsafe { PasteboardSynchronize(pasteboard.0) };
@@ -754,7 +766,11 @@ pub(super) const CLIPBOARD_MANAGER_MARKERS: [&str; 2] = [
     "org.nspasteboard.AutoGeneratedType",
 ];
 
-fn write_clipboard_text(clipboard: &NSPasteboard, text: &str, transient: bool) -> Result<()> {
+pub(crate) fn write_clipboard_text(
+    clipboard: &NSPasteboard,
+    text: &str,
+    transient: bool,
+) -> Result<()> {
     // One item carrying the text and its markers, published by a single write,
     // so a polling clipboard manager never observes the text without them.
     let item = NSPasteboardItem::new();
@@ -772,7 +788,7 @@ fn write_clipboard_text(clipboard: &NSPasteboard, text: &str, transient: bool) -
     write_items(clipboard, &[item])
 }
 
-pub(super) fn restore_clipboard(
+pub(crate) fn restore_clipboard(
     clipboard: &NSPasteboard,
     snapshot: &ClipboardSnapshot,
 ) -> Result<()> {
@@ -902,7 +918,7 @@ fn cf_data(value: CfDataRef) -> Result<Vec<u8>> {
 /// Labs › Smart spacing: one leading space when the character before the
 /// focused app's cursor asks for it. A selection, or a cursor the app
 /// doesn't expose through Accessibility, leaves the text unchanged.
-fn with_smart_spacing(text: &str) -> String {
+pub(crate) fn with_smart_spacing(text: &str) -> String {
     let previous = crate::dictation::context::frontmost_pid()
         .and_then(crate::accessibility::char_before_caret);
     match previous {

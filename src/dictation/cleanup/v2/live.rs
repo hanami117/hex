@@ -10,7 +10,16 @@ use crate::app_settings::DictationStyle;
 #[cfg(not(test))]
 use std::time::{Duration, Instant};
 
+type Rendered = (String, Vec<super::decode::Action>, usize);
+
 pub(super) enum Scored {
+    #[cfg(not(test))]
+    Prepared {
+        scores: Box<Scored>,
+        rendered: Rendered,
+        protected: ProtectedTerms,
+        compounds: post::CompoundVocabulary,
+    },
     V2(runtime::Scored),
     V3 {
         logits: Vec<v3::Logits>,
@@ -25,8 +34,24 @@ impl Scored {
         text: &str,
         protected: &ProtectedTerms,
         compounds: &post::CompoundVocabulary,
-    ) -> Result<(String, Vec<super::decode::Action>, usize), String> {
+    ) -> Result<Rendered, String> {
         match self {
+            #[cfg(not(test))]
+            Self::Prepared {
+                scores,
+                rendered,
+                protected: saved,
+                compounds: joins,
+            } => {
+                // The tagger already matched text, ASR and style exactly.
+                // Profile and screen terms are only final at delivery.
+                if saved == protected && joins == compounds {
+                    tracing::debug!("reused rendered cleanup preview");
+                    Ok(rendered.clone())
+                } else {
+                    scores.render(text, protected, compounds)
+                }
+            }
             Self::V2(scored) => pipeline::line(text, scored, protected, compounds),
             Self::V3 {
                 logits,
@@ -77,6 +102,7 @@ pub(super) fn asr(model: crate::transcription::models::TranscriptionModelId) -> 
 }
 
 #[cfg(not(test))]
+#[derive(PartialEq, Eq)]
 pub(super) struct Input {
     pub text: String,
     pub asr: v3::config::Asr,
@@ -136,6 +162,36 @@ impl tagger::Runtime for Runtime {
                     asr: input.asr,
                 })
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_input(input: &mut Input) {
+        // Only English gets a preview. Mode-specific differences still
+        // invalidate the preview at the exact final input comparison.
+        input.text =
+            crate::dictation::config::dictation_profiles().preview_corrections(&input.text);
+    }
+
+    fn prepare_preview(input: &Input, scores: Scored) -> Scored {
+        let entries = crate::dictation::vocabulary::entries();
+        let terms = entries.iter().map(|entry| entry.term.as_str());
+        let protected = ProtectedTerms::new(terms.clone());
+        let compounds = post::CompoundVocabulary::new(terms);
+        let Ok(rendered) = scores.render(&input.text, &protected, &compounds) else {
+            return scores;
+        };
+        Scored::Prepared {
+            scores: Box::new(scores),
+            rendered,
+            protected,
+            compounds,
+        }
+    }
+
+    fn clear_preview(model: &Model) {
+        if let Model::V3(model) = model {
+            model.clear_preview();
         }
     }
 

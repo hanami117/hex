@@ -11,6 +11,10 @@
 //!
 //! The Sounds sheet draws its preview of the HUD with the same [`Painter`].
 
+#[cfg(target_os = "macos")]
+mod blood;
+#[cfg(target_os = "macos")]
+mod blood_route;
 pub(crate) mod classic;
 /// Where the HUD sits beside the meeting capsules and Annotate's surfaces.
 mod dock;
@@ -104,6 +108,8 @@ pub(super) fn plate_height() -> f32 {
 #[derive(Clone)]
 pub(crate) struct HudSender {
     overlay: OverlayHandle<Hud>,
+    #[cfg(target_os = "macos")]
+    inline: blood_route::Route,
     /// Whether a capture is active, so an older job's failure never covers
     /// a newer recording's live notice.
     recording: Arc<AtomicBool>,
@@ -347,6 +353,10 @@ impl HudPresence {
 /// The overlay's state: the model and what it last drew.
 pub(crate) struct Hud {
     model: IndicatorModel,
+    #[cfg(target_os = "macos")]
+    pill: blood::Pill,
+    #[cfg(target_os = "macos")]
+    inline: blood_route::Route,
     classic: classic::ClassicModel,
     in_classic: bool,
     #[cfg(target_os = "macos")]
@@ -504,6 +514,10 @@ impl Hud {
 
     fn handle(&mut self, event: HudEvent) {
         let starts = matches!(&event, HudEvent::Started);
+        #[cfg(target_os = "macos")]
+        if starts {
+            self.reset_pill();
+        }
         let meter = matches!(&event, HudEvent::Meter { .. });
         // A capture's start (or dot-scope change) sends the display and
         // placement to Rune again, so a placement Rune resolved wrong on
@@ -735,6 +749,8 @@ impl Hud {
     }
 
     fn dismiss(&mut self, fade: bool) {
+        #[cfg(target_os = "macos")]
+        self.reset_pill();
         #[cfg(target_os = "windows")]
         {
             // The next show starts a new step, not one from the frame before
@@ -837,6 +853,8 @@ fn prebuilt(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Painte
 /// Adds the HUD's overlay to the app; send its events through the returned
 /// sender.
 pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
+    #[cfg(target_os = "macos")]
+    let inline = blood_route::Route::default();
     let animating = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "macos")]
     let shown = Arc::new(AtomicBool::new(false));
@@ -885,6 +903,10 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
         }),
         Hud {
             model,
+            #[cfg(target_os = "macos")]
+            pill: blood::Pill::default(),
+            #[cfg(target_os = "macos")]
+            inline: inline.clone(),
             classic: classic::ClassicModel::new(now),
             in_classic: false,
             #[cfg(target_os = "macos")]
@@ -921,6 +943,8 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
     overlay.update(move |hud, _| hud.this = Some(this));
     HudSender {
         overlay,
+        #[cfg(target_os = "macos")]
+        inline,
         recording: Arc::default(),
         #[cfg(target_os = "macos")]
         animating,
@@ -1319,7 +1343,7 @@ impl Compositor<Hud> for HudCompositor {
         {
             let glass_hud = crate::labs::liquid_glass_hud();
             if !glass_hud && !f.rt.state.hover.ui_visible() && !f.rt.state.hover.ui_built() {
-                // Exact stock macOS path while Labs › Liquid Glass HUD is off.
+                blood_route::prewarm(f);
                 let hud = &mut f.rt.state;
                 hud.reduce = reduce;
                 let now = Instant::now();
@@ -1337,7 +1361,11 @@ impl Compositor<Hud> for HudCompositor {
                     drop(clear_pass(f.encoder, f.target));
                     return;
                 };
-                paint(painter(&mut self.gpu, f), f, &drawn, layout, target);
+                if hud.pill_layout() {
+                    blood::render(f, &drawn, layout, target);
+                } else {
+                    paint(painter(&mut self.gpu, f), f, &drawn, layout, target);
+                }
                 f.rt.state.drawn = Some(drawn);
                 return;
             }

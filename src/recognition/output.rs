@@ -145,7 +145,10 @@ pub(super) fn finish_dictation_with(
     events: &mut EventLog,
     indicator: DictationSink<'_>,
 ) -> Result<FinishResult> {
-    let clip = match capture.finish_with_tail(ended_at, tail)? {
+    let started = Instant::now();
+    let finish = capture.finish_with_tail(ended_at, tail)?;
+    let finalized = Instant::now();
+    let clip = match finish {
         Finish::Transcribe(clip) if !clip.is_near_silent() => clip,
         // The microphone failed first and the audio owner kept what it
         // heard. Claim it now, under this capture's own target and context:
@@ -174,6 +177,15 @@ pub(super) fn finish_dictation_with(
             });
         }
     };
+    // The worker's pipeline timer starts after these steps.
+    let checked = Instant::now();
+    tracing::info!(
+        audio_ms = clip.duration_ms(),
+        audio_finalize_ms = finalized.duration_since(started).as_millis(),
+        speech_check_ms = checked.duration_since(finalized).as_millis(),
+        release_to_submit_ms = release_instant(ended_at).elapsed().as_millis(),
+        "dictation ready for transcription"
+    );
     // The audio owner already announced a release with a tail.
     if tail.is_zero() {
         feedback::play(Tone::DictationStop);

@@ -15,7 +15,7 @@ repository = "https://github.com/anomalyco/hex"
 # defeat `exclude`.
 [workspace]
 members = ["crates/console", "crates/router"]
-exclude = ["crates/capture", "crates/capture-core"]
+exclude = ["crates/capture", "crates/capture-core", "vendor/transcribe.cpp"]
 
 [[test]]
 name = "keyboard_layout"
@@ -43,7 +43,8 @@ debug = false
 [profile.release]
 strip = true
 
-# transcribe.cpp 0.6.0 (branch hex/0.6.0-allowed-languages) plus five Hex patches:
+# Vendored anomalyco/transcribe.cpp at e5570b1 with local Metal, Core ML,
+# audio preprocessing and VAD changes. The base revision includes these Hex patches:
 # - ggml-vulkan optional shader subset (GGML_VULKAN_SHADER_TYPES,
 #   GGML_VULKAN_MUL_MAT_ID; see `CMAKE_ARGS` in .cargo/config.toml)
 # - ggml-metal residency heartbeat that sleeps once its keep-alive runs out
@@ -56,9 +57,9 @@ strip = true
 # (The NeMo padding-frame fix #252/#255 is included in upstream 0.4.2+.)
 # Drop this once a transcribe.cpp release carries them.
 [patch.crates-io]
-transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e" }
-transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e" }
-transcribe-cpp-types = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "e5570b1e4584eacfb075d245366dc22a940e0f6e" }
+transcribe-cpp = { path = "vendor/transcribe.cpp/bindings/rust/transcribe-cpp" }
+transcribe-cpp-sys = { path = "vendor/transcribe.cpp" }
+transcribe-cpp-types = { path = "vendor/transcribe.cpp/bindings/rust/transcribe-cpp-types" }
 # The crates Rune patches in its own workspace (Rune's README, "Depending on
 # Rune"): a dependency's `[patch]` never reaches the workspace that depends on
 # it, and without these Hex builds against stock winit, sctk-adwaita,

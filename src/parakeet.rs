@@ -710,6 +710,7 @@ fn run_output_worker(
     state: &Mutex<WorkerState>,
     events: &mpsc::Sender<WorkerEvent>,
 ) {
+    prioritize_inference_thread();
     let mut paster = Paster::new(activity);
     let mut last_transcript = None;
     let mut ordered = OrderedOutputs::default();
@@ -796,6 +797,7 @@ fn run_processor_worker(
     events: &mpsc::Sender<WorkerEvent>,
     transformations: &crate::personal_commands::TransformationClient,
 ) {
+    prioritize_inference_thread();
     loop {
         let job = jobs
             .lock()
@@ -1403,6 +1405,11 @@ impl Parakeet {
 
     pub(crate) fn model_id(&self) -> Option<TranscriptionModelId> {
         self.selection.as_ref().map(|selection| selection.model)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn transcribe_file_batch(&mut self, pieces: &[&[f32]]) -> Result<String> {
+        self.session.transcribe_file_batch(pieces, &self.options)
     }
 
     /// Low-level GGUF entry point over prepared audio. `Transcriber` owns the

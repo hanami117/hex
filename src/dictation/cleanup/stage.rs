@@ -156,6 +156,24 @@ pub(crate) fn prepare() {
     }
 }
 
+/// Speculatively scores a candidate transcript on the warm cleanup tagger
+/// thread while a dictation finishes. Reused only on exact text+model+style match.
+pub(crate) fn prefetch(
+    text: &str,
+    model: Option<crate::transcription::models::TranscriptionModelId>,
+    language: &str,
+) {
+    #[cfg(not(test))]
+    if crate::app_settings::clean_up_what_i_say() && applies_to(language) {
+        let style = crate::labs::dictation_style();
+        if style != Some(DictationStyle::Verbatim) {
+            super::v2::prefetch(text, model, style);
+        }
+    }
+    #[cfg(test)]
+    let _ = (text, model, language);
+}
+
 /// Whether the loaded cleanup tagger will run and punctuate a dictation with
 /// `processes` (not raw paste or service) in `language`.
 pub(crate) fn will_punctuate(processes: bool, language: &str) -> bool {

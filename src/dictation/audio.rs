@@ -127,9 +127,9 @@ struct State {
     captured_through: AtomicU64,
     device_name: Mutex<String>,
     recording: AtomicBool,
+    intentional: AtomicBool,
     recovering: AtomicBool,
-    /// Whether the microphone stream is open, for the listener: while it is
-    /// not, a press anchors its capture to wall-clock time.
+    /// When closed, anchor presses to wall-clock time.
     open: AtomicBool,
     /// Whether the resolved or open microphone uses Bluetooth.
     bluetooth: AtomicBool,
@@ -206,9 +206,7 @@ enum Command {
 struct Owner {
     input: RecoveringAudioInput,
     release_while_idle: bool,
-    /// Whether the person is demonstrably away (the display asleep, the
-    /// session locked, or the Mac asleep). Away releases the warm microphone
-    /// without the lab's linger window.
+    /// Lock or sleep releases the warm microphone without the linger window.
     away: bool,
     /// Labs › Keep mic open after dictating: how long a finished or
     /// cancelled capture's microphone keeps open before it is released.
@@ -232,17 +230,13 @@ struct Owner {
     engine: Option<Arc<TranscriptionEngine>>,
     /// When the stream last opened or reopened, while it is open.
     stream_opened_at: Option<Instant>,
-    /// The capture pressed while the microphone was released, before its
-    /// stream delivers its first audio. Its start tone waits for that audio
-    /// (`ReadyIntentional`): opening the tone's output while the microphone
-    /// starts (a Bluetooth output can take hundreds of milliseconds) held
-    /// back the microphone's first audio on macOS (#3127). A Bluetooth
-    /// input waits for audio above its profile-switch silence (#3521).
+    /// After a cold start, wait for `ReadyIntentional` before playing the tone.
+    /// Opening output earlier delays the first samples on macOS (#3127).
+    /// Bluetooth inputs also wait out profile-switch silence (#3521).
     first_audio: FirstAudio,
     /// When the timeline last had a gap or the stream last failed.
     discontinuity_at: Option<Instant>,
-    /// Labs › Stop phrase: this capture's detector, fresh for every capture
-    /// (a finished one never counts toward the next).
+    /// Each capture starts with a fresh stop phrase detector.
     stop_phrase: crate::dictation::stop_phrase::Detector,
     /// The `capture` experiment's sink. While set, the microphone stays open
     /// even with release-while-idle and switches only once it closes.
@@ -371,9 +365,7 @@ impl DictationAudio {
         self.state.recovering.load(Ordering::Acquire)
     }
 
-    /// Whether the microphone stream is open now. A press makes its capture
-    /// start at wall-clock time until this is true again, because a closed
-    /// input has no timeline to anchor to.
+    /// A closed input has no timeline, so presses use wall-clock time.
     pub fn is_open(&self) -> bool {
         self.state.open.load(Ordering::Acquire)
     }
@@ -441,14 +433,17 @@ impl DictationAudio {
     }
 
     pub fn become_intentional(&self, at: CaptureInstant) -> Result<bool> {
+        // A hold crosses the threshold once. Subsequent polls (including
+        // key-up) need no round trip. Finish still drains through its own
+        // timestamp before deciding how much audio to keep.
+        if self.state.intentional.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         self.call(|reply| Command::BecomeIntentional { at, reply })
     }
 
-    /// Counts the active capture as intentional now, without a hold: a
-    /// `hex dictation start` has no shortcut press to judge. True when the
-    /// open capture just became intentional; a capture still waiting for the
-    /// microphone becomes intentional when it opens and reports
-    /// `ReadyIntentional`.
+    /// Programmatic starts have no hold threshold. A pending microphone
+    /// reports ReadyIntentional when its first audio arrives.
     pub fn mark_intentional(&self) -> Result<bool> {
         self.call(|reply| Command::MarkIntentional { reply })
     }
@@ -672,6 +667,7 @@ impl Owner {
             captured_through: AtomicU64::new(0),
             device_name: Mutex::new(device_name),
             recording: AtomicBool::new(false),
+            intentional: AtomicBool::new(false),
             recovering: AtomicBool::new(input.is_recovering()),
             open: AtomicBool::new(input.is_open()),
             bluetooth: AtomicBool::new(input.is_bluetooth()),
@@ -747,9 +743,9 @@ impl Owner {
                 continue;
             }
             let capture_idle = self.input_idle();
-            let event = self
-                .input
-                .recv_timeout(Duration::from_millis(10), capture_idle);
+            // Keep Stop responsive during capture without polling as often when idle.
+            let timeout = Duration::from_millis(if capture_idle { 10 } else { 2 });
+            let event = self.input.recv_timeout(timeout, capture_idle);
             self.handle_input(event);
             // The environment reports output suppression from its own
             // thread, so the head rises here, before the next chunk or the
@@ -802,6 +798,9 @@ impl Owner {
                     }
                     CaptureSlot::Recording { .. } => {
                         let became = self.capture.become_intentional(at);
+                        self.state
+                            .intentional
+                            .store(self.capture.is_intentional(), Ordering::Release);
                         self.first_audio.became_intentional(became)
                     }
                     CaptureSlot::Idle => false,
@@ -957,12 +956,8 @@ impl Owner {
         }
     }
 
-    /// Waits a bounded time for the release tail
-    /// ([`DictationCapture::release_tail`]): the base tail plus
-    /// [`TAIL_DELIVERY_GRACE`], or the longest tail plus the grace once
-    /// speech grows it. Returns the tail to keep. A stream failure or
-    /// discontinuity inside the tail must not discard the finishing capture,
-    /// so the first such event is returned for handling afterwards.
+    /// Drain through the release tail plus delivery grace. Defer any stream
+    /// failure until the caller has finished the clip already captured.
     fn drain_tail(
         &mut self,
         ended_at: CaptureInstant,
@@ -1021,8 +1016,7 @@ impl Owner {
         matches!(self.slot, CaptureSlot::Idle) && self.pending_input.oldest().is_none()
     }
 
-    /// Moves the capture slot into an active phase (`Pending` or `Recording`)
-    /// and publishes `State::recording = true`.
+    /// Publish a pending or recording slot with a fresh hold threshold.
     fn enter(&mut self, slot: CaptureSlot) {
         debug_assert!(!matches!(slot, CaptureSlot::Idle));
         debug_assert_eq!(
@@ -1030,17 +1024,18 @@ impl Owner {
             matches!(slot, CaptureSlot::Recording { .. })
         );
         self.slot = slot;
+        self.state.intentional.store(false, Ordering::Release);
         self.state.recording.store(true, Ordering::Release);
     }
 
-    /// Leaves any active capture, returning the slot to `Idle` and publishing
-    /// `State::recording = false`.
+    /// Publish the idle slot after the capture ends.
     fn leave(&mut self) {
         debug_assert!(!self.capture.is_recording());
         self.input.pin_capture_device(None);
         crate::audio::airpods_stereo::note_dictation_finished();
         self.first_audio = FirstAudio::default();
         self.slot = CaptureSlot::Idle;
+        self.state.intentional.store(false, Ordering::Release);
         self.state.recording.store(false, Ordering::Release);
     }
 

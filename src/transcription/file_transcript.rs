@@ -169,7 +169,7 @@ pub fn transcribe_audio_file(
     // as it transcribes, and damage found later names the position where it
     // is (`12:34` into the file).
     pieces
-        .validate()
+        .prepare_file(&selection)
         .map_err(|error| file_error(source, error))?;
     let total = pieces.duration_ms().filter(|total| *total > 0);
     let (mut service, handle) =
@@ -240,9 +240,13 @@ fn transcribe_pieces(
         if cancel.load(Ordering::Acquire) {
             return Err(FileTranscriptError::Cancelled);
         }
-        let Some(samples) = pieces.next().map_err(|error| file_error(source, error))? else {
+        let Some(samples) = pieces
+            .next_batch(selection, || cancel.load(Ordering::Acquire))
+            .map_err(|error| file_error(source, error))?
+        else {
             break;
         };
+        still_wanted(cancel)?;
         let text = transcribe_piece(handle, selection, samples, cancel)?;
         if !text.is_empty() {
             texts.push(text);

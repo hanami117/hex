@@ -4,10 +4,10 @@
 
 use super::*;
 
-pub(crate) fn nano_cpu(model: crate::transcription::models::TranscriptionModelId) -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && model == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano
-        && feature_on(Feature::CohereFast)
+pub(crate) fn nano_cpu(_model: crate::transcription::models::TranscriptionModelId) -> bool {
+    // Cohere Transcribe 2 Nano runs on the fused zero-sync Metal engine on
+    // Apple Silicon (3-6x faster than CPU with identical Q8_0 quality).
+    false
 }
 
 pub(crate) fn codex() -> bool {

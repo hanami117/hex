@@ -676,24 +676,7 @@ impl OfflineGgufSession {
                         &crate::transcription::auto_languages::pick(&transcript),
                     );
                 }
-                drop_subtitle_credit(&mut transcript);
-                tidy_cjk_spacing(&mut transcript);
-                if correct_spellings {
-                    crate::dictation::vocabulary::correct_sounds_like(&mut transcript);
-                }
-                if kind.takes_vocabulary() {
-                    // Labs › Sound-alike vocabulary, for every model.
-                    let language = transcript
-                        .language
-                        .clone()
-                        .or_else(|| options.language.clone())
-                        .unwrap_or_default();
-                    crate::dictation::vocabulary::correct_sound_alikes(
-                        &mut transcript,
-                        &language,
-                        cohere,
-                    );
-                }
+                Self::finish_text(&mut transcript, &options, kind, correct_spellings, cohere);
                 transcript
             },
         );
@@ -705,7 +688,7 @@ impl OfflineGgufSession {
         }
         let reusable =
             result.is_ok() || matches!(&result, Err(transcribe_cpp::Error::Aborted { .. }));
-        if cohere && reusable && samples.len() <= 8 * 16_000 {
+        if self.architecture == "cohere_v2" && reusable && samples.len() <= 35 * 16_000 {
             session.clear_cancel_token();
             self.session = Some(session);
             return result;
@@ -721,6 +704,82 @@ impl OfflineGgufSession {
                 Err(run_error) => Err(run_error),
             },
         }
+    }
+
+    fn finish_text(
+        transcript: &mut transcribe_cpp::Transcript,
+        options: &transcribe_cpp::RunOptions,
+        kind: RunKind,
+        correct_spellings: bool,
+        cohere: bool,
+    ) {
+        drop_subtitle_credit(transcript);
+        tidy_cjk_spacing(transcript);
+        if correct_spellings {
+            crate::dictation::vocabulary::correct_sounds_like(transcript);
+        }
+        if kind.takes_vocabulary() {
+            // Labs › Sound-alike vocabulary, for every model.
+            let language = transcript
+                .language
+                .clone()
+                .or_else(|| options.language.clone())
+                .unwrap_or_default();
+            crate::dictation::vocabulary::correct_sound_alikes(transcript, &language, cohere);
+        }
+    }
+
+    /// Fixed-language Nano has no vocabulary prompt or language detection.
+    /// Keep each piece's normal text corrections and join in input order.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn transcribe_file_batch(
+        &mut self,
+        pieces: &[&[f32]],
+        options: &transcribe_cpp::RunOptions,
+    ) -> Result<String> {
+        let options = transcribe_cpp::RunOptions {
+            timestamps: transcribe_cpp::TimestampKind::None,
+            ..options.clone()
+        };
+        if let [one] = pieces {
+            return Ok(self.run(one, &options)?.text);
+        }
+        let mut session = match self.session.take() {
+            Some(session) => session,
+            None => self.model.session_with(&self.options)?,
+        };
+        if let Some(cancel) = job_cancel() {
+            session.set_cancel_token(&cancel);
+        }
+        let results = session.run_batch(pieces, &options)?;
+        if results.len() != pieces.len() {
+            return Err(eyre!("incomplete transcription batch"));
+        }
+        let cohere = self.fast_cohere();
+        let correct = corrects_sounds_like(
+            self.vocabulary,
+            RunKind::Transcript,
+            cohere || crate::dictation::vocabulary::corrects_spellings_only(),
+        );
+        let mut texts = Vec::new();
+        for result in results {
+            let mut transcript = salvage_recoverable_outcome(result, RunKind::Transcript)?;
+            Self::finish_text(
+                &mut transcript,
+                &options,
+                RunKind::Transcript,
+                correct,
+                cohere,
+            );
+            let text = transcript.text.trim();
+            if !text.is_empty() {
+                texts.push(text.to_owned());
+            }
+        }
+        self.last_run = Some(Instant::now());
+        session.clear_cancel_token();
+        self.session = Some(session);
+        Ok(texts.join(" "))
     }
 
     fn fast_cohere(&self) -> bool {
@@ -759,15 +818,17 @@ impl OfflineGgufSession {
     ) -> Result<Heard> {
         // Cohere normally also runs its CTC head and word alignment. Only
         // timed callers consume those, and they have a separate entry point.
+        // Untimed cohere_v2 also handles long-form 35s energy chunking
+        // internally in transcribe.cpp so multi-chunk ANE+Metal batching runs.
         let untimed;
-        let options = if self.fast_cohere() {
+        let (options, max_audio_samples) = if self.architecture == "cohere_v2" {
             untimed = transcribe_cpp::RunOptions {
                 timestamps: transcribe_cpp::TimestampKind::None,
                 ..options.clone()
             };
-            &untimed
+            (&untimed, None)
         } else {
-            options
+            (options, max_audio_samples)
         };
         let (audio, _) = self.whisper_audio(samples);
         let samples = audio.as_ref();

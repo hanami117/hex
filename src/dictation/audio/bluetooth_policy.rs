@@ -243,8 +243,17 @@ impl super::Owner {
         reply: SyncSender<Finish>,
     ) {
         crate::audio::airpods_stereo::note_dictation_activity();
-        self.capture.limit_stream_to(at, tail);
-        self.drain_through(at);
+        // When a shortcut finishes with a release tail, drain audio through
+        // `at` before `limit_stream_to` triggers `prepare_release`, so Nano's
+        // release speculation sees the full audio through key-down on the first
+        // attempt instead of cancelling and restarting 5 ms later.
+        if !tail.is_zero() {
+            self.drain_through(at);
+            self.capture.limit_stream_to(at, tail);
+        } else {
+            self.capture.limit_stream_to(at, tail);
+            self.drain_through(at);
+        }
         let bluetooth = self.teardowns_bluetooth();
         let announced = matches!(self.slot, super::CaptureSlot::Recording { .. })
             && !tail.is_zero()
@@ -289,7 +298,6 @@ impl super::Owner {
             super::CaptureSlot::Recording { .. } => self.capture.finish_with_tail(at, tail),
             super::CaptureSlot::Idle => Finish::Discard,
         };
-        crate::audio::airpods_stereo::note_dictation_finished();
         self.leave();
         if bluetooth {
             self.teardown_bluetooth_environment(environment, announced);

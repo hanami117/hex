@@ -77,11 +77,15 @@ pub fn apply(transcript: &str, language: &str) -> String {
 
 /// The symbol whose words start at `start`, and where they end.
 fn symbol_at(chars: &[char], start: usize, spanish: bool) -> Option<(char, Join, usize)> {
+    let initial = fold(chars[start]);
     let spanish = if spanish { SPANISH } else { &[] };
     SYMBOLS
         .iter()
         .chain(spanish)
         .find_map(|(words, symbol, join)| {
+            if !words[0].starts_with(initial) {
+                return None;
+            }
             let mut position = start;
             for (number, word) in words.iter().enumerate() {
                 if number > 0 {

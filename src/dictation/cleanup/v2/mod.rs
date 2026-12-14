@@ -45,6 +45,26 @@ pub(super) fn warm() {
     TAGGER.warm();
 }
 
+/// Speculatively scores one single-line candidate transcript on the tagger
+/// thread so a matching dictation hits the cache with zero neural latency.
+#[cfg(not(test))]
+pub(super) fn prefetch(
+    text: &str,
+    model: Option<crate::transcription::models::TranscriptionModelId>,
+    style: Option<DictationStyle>,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || !TAGGER.loaded() {
+        return;
+    }
+    let asr = model.map_or(v3::config::Asr::Qwen3, live::asr);
+    TAGGER.prefetch(live::Input {
+        text: trimmed.to_owned(),
+        asr,
+        style,
+    });
+}
+
 /// Frees the loaded model.
 pub(super) fn release() {
     #[cfg(not(test))]

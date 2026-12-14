@@ -597,13 +597,26 @@ fn web_url(url: &str) -> Option<Url> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn frontmost_bundle_path() -> Option<std::path::PathBuf> {
+pub(crate) struct PasteApp {
+    pub pid: i32,
+    pub bundle_id: Option<String>,
+    pub path: Option<std::path::PathBuf>,
+}
+
+/// Read all insertion hints from the same running application. A focus
+/// change between separate workspace queries could mix two apps.
+#[cfg(target_os = "macos")]
+pub(crate) fn frontmost_paste_app() -> Option<PasteApp> {
     autoreleasepool(|_| {
-        NSWorkspace::sharedWorkspace()
-            .frontmostApplication()?
-            .bundleURL()?
-            .path()
-            .map(|path| path.to_string().into())
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        Some(PasteApp {
+            pid: app.processIdentifier(),
+            bundle_id: app.bundleIdentifier().map(|id| id.to_string()),
+            path: app
+                .bundleURL()
+                .and_then(|url| url.path())
+                .map(|path| path.to_string().into()),
+        })
     })
 }
 

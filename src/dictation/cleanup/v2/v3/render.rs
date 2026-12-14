@@ -8,6 +8,9 @@ use super::{
 fn winner(logits: &[f32], floor: f64) -> usize {
     let peak = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let best = logits.iter().position(|&v| v == peak).unwrap_or(0);
+    if best == 0 {
+        return 0;
+    }
     let total: f64 = logits.iter().map(|&v| f64::from(v - peak).exp()).sum();
     if total.recip() >= floor { best } else { 0 }
 }

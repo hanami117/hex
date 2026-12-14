@@ -484,6 +484,12 @@ impl Profiles {
             || (profile.prompt_rewrite && crate::dictation::prompt_rewrite::runs_here())
     }
 
+    #[cfg(all(target_os = "macos", not(test)))]
+    pub(crate) fn preview_corrections(&self, text: &str) -> String {
+        let labs = DictationLabs::current();
+        self.corrected(&self.default, text, "en", Source::Dictation, labs)
+    }
+
     fn corrected(
         &self,
         profile: &Profile,
@@ -493,9 +499,7 @@ impl Profiles {
         labs: DictationLabs,
     ) -> String {
         let prepared = prepare_transcript(transcript, language, source, labs);
-        profile
-            .replacements
-            .replace(&self.global.replace(&prepared))
+        self.global.apply_with(&profile.replacements, prepared).0
     }
 
     /// Whether processing `transcript` would run a voice prompt request: the
@@ -519,13 +523,8 @@ impl Profiles {
             return false;
         };
         let profile = self.select(context);
-        let corrected = self.corrected(
-            profile,
-            transcript,
-            language,
-            source,
-            DictationLabs::current(),
-        );
+        let labs = DictationLabs::current();
+        let corrected = self.corrected(profile, transcript, language, source, labs);
         matches!(
             crate::dictation::voice_prompt::instruction(&corrected, &phrase),
             Some(instruction) if !matches!(instruction, Instruction::Nothing)
@@ -611,10 +610,8 @@ impl Profiles {
         labs: DictationLabs,
     ) -> Processed {
         let profile = self.select(context);
-        // Labs › Spoken formatting, spoken symbols, and filler words only
-        // make sense for speech: typed text starts from what is already
-        // written and skips them.
-        let corrected = self.corrected(profile, transcript, language, source, labs);
+        let prepared = prepare_transcript(transcript, language, source, labs);
+        let (corrected, written) = self.global.apply_with(&profile.replacements, prepared);
         // Labs › Dictation style writes a dictation's final text, after the
         // corrections and any rewrite and before the transformations.
         let is_dictation = style_dictation && source == Source::Dictation;
@@ -679,7 +676,10 @@ impl Profiles {
                     style,
                     numbers_only,
                     cancelled,
-                    vocabulary: &profile.vocabulary,
+                    vocabulary: &crate::dictation::vocabulary::merged(
+                        &written,
+                        &profile.vocabulary,
+                    ),
                     screen_terms: &context.screen_terms,
                 },
             );
