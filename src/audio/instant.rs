@@ -164,9 +164,11 @@ impl CaptureClock {
             if self.last_driver.is_none()
                 && let Some(last) = self.last
             {
-                // The fallback started on the process clock. Use the next
-                // packet's start as the origin for QPC deltas, not its epoch.
-                self.offset_ns = i128::from(last.0) - i128::from(reported_at.0);
+                // The fallback started on the process clock. Preserve a stall
+                // before the first timed packet, or append to queued audio
+                // when it already leads wall time.
+                let start = last.max(now().sub_frames(frames, sample_rate));
+                self.offset_ns = i128::from(start.0) - i128::from(reported_at.0);
             }
             self.last_driver = Some(reported_at);
             self.fallback = None;
@@ -524,6 +526,17 @@ mod clock_tests {
             let third = clock.captured_through_at(stalled, FRAMES, RATE, anchor());
             assert_eq!(third, later(second, Duration::from_secs(2)));
         }
+    }
+
+    #[test]
+    fn a_stall_before_the_first_timed_packet_survives_clock_recovery() {
+        let mut clock = CaptureClock::default();
+        let first = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        let resumed = later(first, Duration::from_secs(2));
+        let qpc = CaptureInstant::from_nanos(90_000_000_000);
+        assert_eq!(clock.captured_through_at(qpc, FRAMES, RATE, resumed), resumed);
+        let next = clock.captured_through_at(later(qpc, period()), FRAMES, RATE, resumed);
+        assert_eq!(next, later(resumed, period()));
     }
 
     #[test]
