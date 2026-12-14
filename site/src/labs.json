@@ -154,7 +154,7 @@
       "oses": [
         "macos"
       ],
-      "summary": "When you dictate into the OpenCode desktop app, Hex pastes the recording along with the words. OpenCode uses the audio when its model can listen, and the words otherwise. Nothing is saved.",
+      "summary": "When you dictate into the OpenCode desktop app, Hex pastes the recording along with the words. OpenCode uses the audio when its model can listen, and the words otherwise. Hex saves the audio to History only if Keep recordings is on.",
       "title": "Paste dictation audio"
     },
     {

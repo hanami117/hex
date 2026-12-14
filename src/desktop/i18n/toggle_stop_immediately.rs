@@ -16,7 +16,7 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ),
     (
         "Stop listening when you press the shortcut again. Text can appear sooner, but pressing too early can cut off your last word.",
-        "Arrête l'écoute dès que vous appuyez à nouveau sur le raccourci. Le texte peut apparaître plus tôt, mais appuyer trop tôt peut couper votre dernier mot.",
+        "Arrêtez l'écoute dès que vous appuyez à nouveau sur le raccourci. Le texte peut apparaître plus tôt, mais appuyer trop tôt peut couper votre dernier mot.",
     ),
 ];
 
@@ -27,7 +27,7 @@ pub(super) const PORTUGUESE: &[(&str, &str)] = &[
     ),
     (
         "Stop listening when you press the shortcut again. Text can appear sooner, but pressing too early can cut off your last word.",
-        "Para de ouvir quando você pressiona o atalho de novo. O texto pode aparecer mais cedo, mas pressionar cedo demais pode cortar sua última palavra.",
+        "Pare de ouvir quando você pressiona o atalho de novo. O texto pode aparecer mais cedo, mas pressionar cedo demais pode cortar sua última palavra.",
     ),
 ];
 
