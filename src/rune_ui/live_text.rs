@@ -1,6 +1,6 @@
 //! The live text plate (Labs): one click-through line
-//! beside the recording HUD with what the dictation has said so far, on
-//! every OS. It shows while a recording has text and hides when the
+//! beside the recording HUD, or inside the bottom pill on macOS.
+//! It shows while a recording has text and hides when the
 //! recording ends ([`crate::dictation::live_text`]); `rune_hud` says where the HUD is,
 //! so the plate sits just past it, on the HUD's screen. A failed dictation
 //! reuses the same plate for one line saying why, for a few seconds or until
@@ -203,7 +203,11 @@ pub(crate) type Place = fn() -> Spot;
 /// applied at once. It's always prewarmed, since Labs › Live text may be
 /// turned on after launch and an unprewarmed plate reappears for a frame with
 /// the last dictation's words (#1075).
-pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
+pub(crate) fn install<S: 'static>(
+    app: &mut rune::App<S>,
+    place: Place,
+    #[cfg(target_os = "macos")] hud: crate::rune_hud::HudSender,
+) {
     let spec = OverlaySpec::new("Hex live text", SIZE, view)
         // Placed for real each time it appears.
         .edge(ScreenEdge::Top)
@@ -225,6 +229,19 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
     let _ = LIVE.set(overlay.clone());
     let _ = PLACE.set(place);
     crate::dictation::live_text::watch(move |partial| {
+        // The bottom pill takes the words directly. End a previous standalone
+        // line if the placement changed, leaving any notice on its own plate.
+        #[cfg(target_os = "macos")]
+        let partial = if let Some(words) = partial
+            && hud.route_words(words)
+        {
+            if !WORDS.load(Ordering::Acquire) {
+                return;
+            }
+            None
+        } else {
+            partial
+        };
         let partial = partial.filter(|partial| !is_blank(partial));
         let Some(Partial { stable, tentative }) = partial.cloned() else {
             // Nothing was published since the last end and no notice is up:
@@ -404,7 +421,7 @@ const RTL_SPACE: f32 = 4.0;
 
 /// Whether the line's first strong letter is right-to-left (Hebrew, Arabic,
 /// Persian, Syriac, Thaana, N'Ko, and their presentation forms).
-fn is_right_to_left(stable: &str, tentative: &str) -> bool {
+pub(crate) fn is_right_to_left(stable: &str, tentative: &str) -> bool {
     stable
         .chars()
         .chain(tentative.chars())

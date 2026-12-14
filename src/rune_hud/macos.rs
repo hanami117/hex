@@ -523,7 +523,8 @@ impl Hud {
             metrics = metrics.pretending_notch();
         }
         let (width, height) = WINDOW;
-        let content = content(tuning.island_spread);
+        let mut content = content(tuning.island_spread);
+        let gap = self.place_pill(&mut content, metrics.visible.y - metrics.frame.y);
         // Labs' notch indicator takes any shown position on a notched screen;
         // Classic indicator draws its own slim bar below the notch instead.
         let ears = hud_placement::notch_placement(
@@ -540,7 +541,6 @@ impl Hud {
             hud_placement::near_pointer(&metrics, content, (pointer.x, pointer.y))
         });
         let bottom = self.position == IndicatorPosition::Bottom;
-        let gap = crate::labs::hud_bottom_gap();
         // Beside the pointer it isn't on an edge; on one, the overlay dock
         // moves it past the meeting capsules and Annotate's surfaces there.
         let placed = match follow {
