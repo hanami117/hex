@@ -939,9 +939,9 @@ pub(super) fn hud(shown: bool) -> Hud {
     };
     Hud {
         model: IndicatorModel::new(dot_scope::lab(), Instant::now()),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         pill: blood::Pill::default(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         inline: blood_route::Route::default(),
         classic: classic::ClassicModel::new(Instant::now()),
         in_classic: false,

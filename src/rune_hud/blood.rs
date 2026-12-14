@@ -7,7 +7,11 @@ use rune::compose::DeviceKey;
 
 pub(super) const HEIGHT: f32 = 28.0;
 const MIN_WIDTH: f32 = 48.0;
+#[cfg(target_os = "macos")]
 pub(super) const MAX_WIDTH: f32 = 315.0;
+/// Inside Linux's 304 pt HUD window (`WINDOW`), with room for the glow.
+#[cfg(not(target_os = "macos"))]
+pub(super) const MAX_WIDTH: f32 = 280.0;
 const PADDING: f32 = 26.0;
 const MASK: wgpu::Extent3d = wgpu::Extent3d {
     width: 1024,
@@ -230,6 +234,7 @@ fn removed_prefix<'a>(before: &'a str, after: &str) -> &'a str {
 /// Right-align the newest end of one line in a fixed mask, letting AppKit
 /// handle kerning, script shaping and fallback fonts. The shader scrolls the
 /// mask, so even a subpixel-wide motion needs no new texture.
+#[cfg(target_os = "macos")]
 fn upload(
     queue: &wgpu::Queue,
     mask: &wgpu::Texture,
@@ -304,6 +309,138 @@ fn upload(
         size.width.round() as f32 / DENSITY,
         removed.round() as f32 / DENSITY,
     ))
+}
+
+/// Linux has no AppKit: rasterize the line with fontconfig's sans-serif face
+/// through ab_glyph, into the same right-aligned mask and with AppKit's
+/// metrics (a 24 px em on the 2× mask, 0.36 px of tracking per character).
+/// Kerning comes from the font's `kern` table; there is no complex-script
+/// shaping or font fallback, so a glyph the face lacks draws as its notdef.
+#[cfg(target_os = "linux")]
+fn upload(
+    queue: &wgpu::Queue,
+    mask: &wgpu::Texture,
+    text: &str,
+    prefix: &str,
+) -> Option<(f32, f32)> {
+    use ab_glyph::{Font, ScaleFont, point};
+
+    const TRACKING: f32 = 0.36;
+    let font = linux_font::face()?;
+    let scale = ab_glyph::PxScale::from(24.0 * font.height_unscaled() / font.units_per_em()?);
+    let scaled = font.as_scaled(scale);
+    let measure = |s: &str| {
+        let mut width = 0.0;
+        let mut previous = None;
+        for c in s.chars() {
+            let id = scaled.glyph_id(c);
+            if let Some(previous) = previous {
+                width += scaled.kern(previous, id);
+            }
+            width += scaled.h_advance(id) + TRACKING;
+            previous = Some(id);
+        }
+        width
+    };
+    let width = measure(text);
+    let removed = if prefix.is_empty() {
+        0.0
+    } else {
+        measure(prefix)
+    };
+
+    let stride = (MASK.width * 4) as usize;
+    let (columns, rows) = (MASK.width as i32, MASK.height as i32);
+    let mut pixels = vec![0u8; stride * MASK.height as usize];
+    // AppKit centers the line's box (ascent to descent plus leading) in the mask.
+    let line_height = scaled.ascent() - scaled.descent() + scaled.line_gap();
+    let baseline = ((MASK.height as f32 - line_height) * 0.5).round() + scaled.ascent();
+    let mut x = (END * DENSITY - width).round();
+    let mut previous = None;
+    for c in text.chars() {
+        let id = scaled.glyph_id(c);
+        if let Some(previous) = previous {
+            x += scaled.kern(previous, id);
+        }
+        let glyph = id.with_scale_and_position(scale, point(x, baseline));
+        if let Some(outline) = font.outline_glyph(glyph) {
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if (0..columns).contains(&px) && (0..rows).contains(&py) {
+                    let i = py as usize * stride + px as usize * 4;
+                    // The shader reads only alpha; white keeps the texels sane.
+                    pixels[i..i + 3].fill(255);
+                    let alpha = (coverage.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    pixels[i + 3] = pixels[i + 3].max(alpha);
+                }
+            });
+        }
+        x += scaled.h_advance(id) + TRACKING;
+        previous = Some(id);
+    }
+    queue.write_texture(
+        mask.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(stride as u32),
+            rows_per_image: None,
+        },
+        MASK,
+    );
+    Some((width.round() / DENSITY, removed.round() / DENSITY))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_font {
+    use std::sync::OnceLock;
+
+    use ab_glyph::FontVec;
+
+    /// The face that stands in for AppKit's system font: fontconfig's
+    /// sans-serif at medium weight, else a common face; loaded once.
+    pub(super) fn face() -> Option<&'static FontVec> {
+        static FACE: OnceLock<Option<FontVec>> = OnceLock::new();
+        FACE.get_or_init(load).as_ref()
+    }
+
+    fn load() -> Option<FontVec> {
+        let mut candidates = Vec::new();
+        if let Some(matched) = crate::desktop::background_process::command("fc-match")
+            .args(["-f", "%{file}\n%{index}", "sans-serif:weight=medium"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+        {
+            let mut lines = matched.lines();
+            if let Some(file) = lines.next().filter(|file| !file.is_empty()) {
+                let index = lines
+                    .next()
+                    .and_then(|i| i.trim().parse().ok())
+                    .unwrap_or(0);
+                candidates.push((file.to_owned(), index));
+            }
+        }
+        for file in [
+            "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ] {
+            candidates.push((file.to_owned(), 0));
+        }
+        let face = candidates.into_iter().find_map(|(file, index)| {
+            let data = std::fs::read(&file).ok()?;
+            FontVec::try_from_vec_and_index(data, index).ok()
+        });
+        if face.is_none() {
+            tracing::warn!("live dictation pill: no font could be loaded; it shows no words");
+        }
+        face
+    }
 }
 
 struct Gpu {
@@ -401,7 +538,8 @@ impl Gpu {
     }
 }
 
-#[cfg(test)]
+// These drive macOS' window placement and Dot scope tuning.
+#[cfg(all(test, target_os = "macos"))]
 mod tests;
 
 #[cfg(test)]

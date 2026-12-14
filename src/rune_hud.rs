@@ -11,9 +11,9 @@
 //!
 //! The Sounds sheet draws its preview of the HUD with the same [`Painter`].
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod blood;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod blood_route;
 pub(crate) mod classic;
 /// Where the HUD sits beside the meeting capsules and Annotate's surfaces.
@@ -108,7 +108,7 @@ pub(super) fn plate_height() -> f32 {
 #[derive(Clone)]
 pub(crate) struct HudSender {
     overlay: OverlayHandle<Hud>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     inline: blood_route::Route,
     /// Whether a capture is active, so an older job's failure never covers
     /// a newer recording's live notice.
@@ -353,9 +353,9 @@ impl HudPresence {
 /// The overlay's state: the model and what it last drew.
 pub(crate) struct Hud {
     model: IndicatorModel,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pill: blood::Pill,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     inline: blood_route::Route,
     classic: classic::ClassicModel,
     in_classic: bool,
@@ -514,7 +514,7 @@ impl Hud {
 
     fn handle(&mut self, event: HudEvent) {
         let starts = matches!(&event, HudEvent::Started);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if starts {
             self.reset_pill();
         }
@@ -749,7 +749,7 @@ impl Hud {
     }
 
     fn dismiss(&mut self, fade: bool) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.reset_pill();
         #[cfg(target_os = "windows")]
         {
@@ -853,7 +853,7 @@ fn prebuilt(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Painte
 /// Adds the HUD's overlay to the app; send its events through the returned
 /// sender.
 pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let inline = blood_route::Route::default();
     let animating = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "macos")]
@@ -903,9 +903,9 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
         }),
         Hud {
             model,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             pill: blood::Pill::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             inline: inline.clone(),
             classic: classic::ClassicModel::new(now),
             in_classic: false,
@@ -943,7 +943,7 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> HudSender {
     overlay.update(move |hud, _| hud.this = Some(this));
     HudSender {
         overlay,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         inline,
         recording: Arc::default(),
         #[cfg(target_os = "macos")]
@@ -1254,8 +1254,8 @@ fn painter<'a>(
 
 impl HudCompositor {
     /// Writes and draws the frame's dots; the lock keeps a pending release
-    /// from dropping the painter mid-frame.
-    #[cfg(not(target_os = "macos"))]
+    /// from dropping the painter mid-frame. Linux's is `blood_route`'s.
+    #[cfg(target_os = "windows")]
     fn draw(&self, f: &mut Frame<'_, Hud>, drawn: &DotFrame, layout: Layout, target: Target) {
         let mut gpu = self.gpu.lock().unwrap_or_else(|error| error.into_inner());
         gpu.generation = gpu.generation.wrapping_add(1);

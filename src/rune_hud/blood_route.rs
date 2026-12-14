@@ -4,7 +4,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Frame, Hud, HudSender, IndicatorPosition, blood, dot_scope, hud_placement};
+#[cfg(target_os = "linux")]
+use super::{DotFrame, HudCompositor, Layout, Target};
+use super::{Frame, Hud, HudSender, IndicatorPosition, blood};
+#[cfg(target_os = "macos")]
+use super::{dot_scope, hud_placement};
 use crate::transcription::engine::Partial;
 
 /// Odd generations route previews to this pill. Closing a route invalidates
@@ -61,15 +65,44 @@ impl HudSender {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl HudCompositor {
+    /// Draws the live dictation pill in place of the dots while it routes
+    /// words (Labs › Live text), else the frame's dots as on Windows; the lock
+    /// keeps a pending release from dropping the painter mid-frame.
+    pub(super) fn draw(
+        &self,
+        f: &mut Frame<'_, Hud>,
+        drawn: &DotFrame,
+        layout: Layout,
+        target: Target,
+    ) {
+        if f.rt.state.route_pill() {
+            blood::render(f, drawn, layout, target);
+            return;
+        }
+        let mut gpu = self.gpu.lock().unwrap_or_else(|error| error.into_inner());
+        gpu.generation = gpu.generation.wrapping_add(1);
+        let painter = super::painter(&mut gpu.painter, f);
+        super::paint(painter, f, drawn, layout, target);
+    }
+}
+
 fn enabled(position: IndicatorPosition) -> bool {
-    position == IndicatorPosition::Bottom
-        && crate::labs::live_text()
+    // macOS keeps the pill for the bottom edge, where it grows out of the
+    // Dock's side. Linux centers the HUD on either edge, so both take it.
+    #[cfg(target_os = "macos")]
+    let edge = position == IndicatorPosition::Bottom;
+    #[cfg(not(target_os = "macos"))]
+    let edge = matches!(position, IndicatorPosition::Top | IndicatorPosition::Bottom);
+    edge && crate::labs::live_text()
         && !crate::labs::classic_indicator()
         && !crate::labs::liquid_glass_hud()
         && !crate::labs::notch_indicator()
         && !crate::labs::indicator_follows_mouse()
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn prewarm(f: &mut Frame<'_, Hud>) {
     // Rune's hidden prewarm precedes the HUD's first real placement.
     if !f.rt.state.model.active() && enabled(crate::app_settings::indicator_position()) {
@@ -80,10 +113,28 @@ pub(super) fn prewarm(f: &mut Frame<'_, Hud>) {
 
 impl Hud {
     pub(super) fn pill_layout(&self) -> bool {
-        self.is_shown()
-            && !self.model.is_demo()
-            && self.model.tuning().placement == dot_scope::Placement::Below
-            && enabled(self.position)
+        // Only macOS' Dot scope has a placement (the pill replaces the dots
+        // drawn below the notch); Linux always draws its dots in the plate.
+        #[cfg(target_os = "macos")]
+        let below = self.model.tuning().placement == dot_scope::Placement::Below;
+        #[cfg(not(target_os = "macos"))]
+        let below = true;
+        self.is_shown() && !self.model.is_demo() && below && enabled(self.position)
+    }
+
+    /// Linux has no window placement to open the route from (macOS'
+    /// [`Self::place_pill`]), so each frame routes before it draws: on while
+    /// the pill shows, cleared once it stops. Returns whether the pill draws.
+    #[cfg(target_os = "linux")]
+    pub(super) fn route_pill(&mut self) -> bool {
+        if !self.pill_layout() {
+            if self.inline.generation().is_some() {
+                self.reset_pill();
+            }
+            return false;
+        }
+        self.inline.set(true);
+        true
     }
 
     pub(super) fn recording_pill(&self) -> bool {
@@ -109,6 +160,7 @@ impl Hud {
 
     /// Keep the last preview and the same surface through processing.
     /// Dismissal or a new recording clears it.
+    #[cfg(target_os = "macos")]
     pub(super) fn place_pill(&mut self, content: &mut hud_placement::Content, dock: f64) -> f64 {
         // Keep routing through key-up. A late hypothesis is discarded by
         // preview_words instead of flashing on the standalone plate.
@@ -129,7 +181,8 @@ impl Hud {
     }
 }
 
-#[cfg(test)]
+// The route tests drive macOS' window placement (`place_pill`).
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::app_settings::LabsSettings;
