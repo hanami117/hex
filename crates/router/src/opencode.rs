@@ -1130,8 +1130,7 @@ fn inline_contact_sheet(directory: &Path, bundle: &ScrawlBundle) -> Vec<serde_js
         .then_some(crate::env::get().as_png)
         .flatten()
         .and_then(|as_png| as_png(&bytes).ok())
-        .map(|png| base64(&png))
-        .filter(|encoded| encoded.len() <= MAX_INLINE_BYTES);
+        .map(|png| base64(&png));
     let (name, mime, encoded) = match png {
         Some(encoded) => (
             Path::new(&bundle.contact_sheet)

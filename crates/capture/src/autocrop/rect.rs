@@ -42,7 +42,7 @@ pub fn contains(outer: Rect, inner: Rect) -> bool {
 }
 
 pub(super) fn clip01(r: Rect) -> Rect {
-    intersect(r, FULL)
+    r.map(|coordinate| coordinate.clamp(0.0, 1.0))
 }
 
 pub(super) fn union_opt(a: Option<Rect>, b: Rect) -> Rect {
