@@ -44,6 +44,11 @@ const MAX_IN_FLIGHT_RELEASE_ATTEMPTS: usize = 3;
 const CHUNK_LEAD_IN_SAMPLES: usize = 1_600;
 /// Maximum quiet tail sent to the decoder (80 ms at 16 kHz).
 const CHUNK_TAIL_SAMPLES: usize = 1_280;
+/// The shortest unsealed piece an offline preview reads (1.5 s at 16 kHz).
+/// Parakeet v3 tells the language from the audio alone, and on less than
+/// this it often reads the opening words of a non-English dictation as
+/// English before correcting itself.
+const PREVIEW_MIN_PIECE_SAMPLES: usize = 24_000;
 
 /// One capture's background pause-chunk pre-encoder.
 ///
@@ -69,6 +74,9 @@ pub struct PauseChunks {
     seen: u64,
     preview: Option<Arc<Attempt>>,
     speculate: bool,
+    /// Reads the unsealed audio while the speaker talks, for Labs › Live
+    /// text, without `speculate`'s release work.
+    preview_offline: bool,
     release: bool,
     preview_end: usize,
     scanned: usize,
@@ -97,6 +105,16 @@ impl PauseChunks {
             && selection.language == "en";
         #[cfg(test)]
         let speculate = speculate && std::env::var_os("HEX_BENCH_BASELINE").is_none();
+        // Linux has no Nano release speculation, but an offline Parakeet reads
+        // a few seconds of audio fast enough to show provisional words twice a
+        // second (Labs › Live text). Its release and final text stay the
+        // ordinary pause-chunk path.
+        let preview_offline = !speculate
+            && cfg!(target_os = "linux")
+            && matches!(
+                selection.model,
+                TranscriptionModelId::ParakeetV3 | TranscriptionModelId::ParakeetV2
+            );
         let segmenter = match selection.model {
             TranscriptionModelId::CohereTranscribe2Nano if fast && selection.language == "en" => {
                 PauseSegmenter::for_english_nano()
@@ -124,6 +142,7 @@ impl PauseChunks {
             seen: 0,
             preview: None,
             speculate,
+            preview_offline,
             release: false,
             preview_end: 0,
             scanned: 0,
@@ -140,6 +159,12 @@ impl PauseChunks {
 
     pub(crate) fn speculating(&self) -> bool {
         self.speculate
+    }
+
+    /// Whether this capture can show provisional words (Labs › Live text):
+    /// Nano's speculation, or an offline model's previews while speaking.
+    pub(crate) fn previews(&self) -> bool {
+        self.speculate || self.preview_offline
     }
 
     pub(crate) fn enable_preview(&mut self) {
@@ -221,8 +246,29 @@ impl PauseChunks {
         }
     }
 
+    /// Once the unsealed piece is long enough to tell its language, each half
+    /// second of new speech asks for another provisional reading of it, only
+    /// while the engine is idle, so readings never queue behind each other or
+    /// delay a sealed chunk. A pause seals the chunk instead, and release
+    /// cancels whatever reading is still running.
+    fn preview_while_speaking(&mut self, recorded: &[f32]) {
+        if self.partials.is_none()
+            || !self.segmenter.speaking()
+            || self.in_flight.load(Ordering::Acquire) != 0
+            || recorded.len() < self.sealed_end + PREVIEW_MIN_PIECE_SAMPLES
+            || recorded.len() < self.preview_end.max(self.sealed_end) + 8_000
+        {
+            return;
+        }
+        self.cancel_preview();
+        self.submit_preview(recorded, recorded.len(), false);
+    }
+
     fn preview_speech(&mut self, recorded: &[f32]) {
         if !self.speculate {
+            if self.preview_offline {
+                self.preview_while_speaking(recorded);
+            }
             return;
         }
         if self.release {
@@ -1222,6 +1268,60 @@ mod tests {
     }
 
     static LABS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Parakeet v3 previews while speaking on Linux (Labs › Live text), one
+    /// reading at a time and only past 1.5 s, and keeps release on the
+    /// ordinary path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parakeet_v3_previews_while_speaking_one_reading_at_a_time() {
+        let (tx, rx) = mpsc::channel();
+        let mut v3 = selection();
+        v3.model = TranscriptionModelId::ParakeetV3;
+        v3.language = "it".into();
+        let mut chunks = PauseChunks::new(1, v3, Arc::default(), tx);
+        assert!(chunks.previews());
+        assert!(!chunks.speculating());
+        let audio = utterance(&[(3_000, 100)], -75.0);
+        let preview = |command: Command| {
+            let Command::PreEncodeChunk(chunk) = command else {
+                panic!("expected PreEncodeChunk");
+            };
+            assert!(chunk.preview);
+            chunk
+        };
+        // Without Live text nothing is read early.
+        chunks.observe(&audio[..200 * 16]);
+        assert_eq!(rx.try_iter().count(), 0);
+        chunks.enable_preview();
+        // Nor under 1.5 s, too little audio to tell the language from.
+        for end in (200 * 16..=1_400 * 16).step_by(320) {
+            chunks.observe(&audio[..end]);
+        }
+        assert_eq!(rx.try_iter().count(), 0);
+        for end in (1_400 * 16..=1_700 * 16).step_by(320) {
+            chunks.observe(&audio[..end]);
+        }
+        // One reading of everything so far, at the first speech frame from
+        // 1.5 s on (the test speech has short gaps); the next waits for the
+        // engine.
+        let first: Vec<_> = rx.try_iter().map(preview).collect();
+        assert_eq!(first.len(), 1);
+        let read = first[0].samples.len();
+        assert!((1_500 * 16..1_600 * 16).contains(&read), "{read}");
+        // The engine finished it: half a second more speech reads again and
+        // the old attempt is cancelled.
+        first[0].in_flight.fetch_sub(1, Ordering::AcqRel);
+        for end in (1_700 * 16..=2_200 * 16).step_by(320) {
+            chunks.observe(&audio[..end]);
+        }
+        let second: Vec<_> = rx.try_iter().map(preview).collect();
+        assert_eq!(second.len(), 1);
+        assert!(second[0].samples.len() >= read + 8_000);
+        assert!(first[0].cancel.is_cancelled());
+        // No Nano release speculation.
+        assert!(!chunks.prepare_release(&audio));
+    }
 
     #[test]
     fn nano_uses_the_release_tail_without_splitting_continuing_speech() {

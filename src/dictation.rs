@@ -1397,7 +1397,7 @@ impl DictationCapture {
             // Nano can preview the unsealed audio with either pause policy.
             if show
                 && let Some(chunks) = &mut recording.pause_chunks
-                && chunks.speculating()
+                && chunks.previews()
             {
                 chunks.enable_preview();
                 recording.show_live_text = true;
