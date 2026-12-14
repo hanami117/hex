@@ -18,8 +18,8 @@
 //! it the wrong text. If Hex exits (`_exit`) or crashes inside the window,
 //! nothing can supply the text and the clipboard reads as empty.
 
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
@@ -47,7 +47,7 @@ const MODE_POLL: Duration = Duration::from_millis(50);
 static SUPPLIER: Mutex<Option<(u64, Retained<LazyText>)>> = Mutex::new(None);
 
 struct LazyTextState {
-    dictation: String,
+    dictation: Arc<str>,
     asked: SyncSender<()>,
 }
 
@@ -77,18 +77,15 @@ define_class!(
     }
 );
 
-// SAFETY: the state is an immutable `String` and a `SyncSender`, both
+// SAFETY: the state is an immutable `Arc<str>` and a `SyncSender`, both
 // `Send + Sync`, and the superclass is a plain `NSObject`.
 unsafe impl Send for LazyText {}
 // SAFETY: as above; `supply` only reads the state.
 unsafe impl Sync for LazyText {}
 
 impl LazyText {
-    fn with(dictation: &str, asked: SyncSender<()>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(LazyTextState {
-            dictation: dictation.to_owned(),
-            asked,
-        });
+    fn with(dictation: Arc<str>, asked: SyncSender<()>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(LazyTextState { dictation, asked });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -97,6 +94,7 @@ impl LazyText {
 /// releases its supplier once the paste is over.
 pub(super) struct LazyPaste {
     pub(super) asked: Receiver<()>,
+    pub(super) text: Arc<str>,
     id: u64,
 }
 
@@ -129,7 +127,8 @@ pub(super) fn reads_can_be_served() -> bool {
 pub(super) fn offer_lazily(clipboard: &NSPasteboard, dictation: &str) -> Result<LazyPaste> {
     static NEXT_ID: Mutex<u64> = Mutex::new(0);
     let (asked_tx, asked) = sync_channel(1);
-    let supplier = LazyText::with(dictation, asked_tx);
+    let text = Arc::<str>::from(dictation);
+    let supplier = LazyText::with(Arc::clone(&text), asked_tx);
     let item = NSPasteboardItem::new();
     let empty = NSData::new();
     let mut ready = CLIPBOARD_MANAGER_MARKERS
@@ -148,7 +147,7 @@ pub(super) fn offer_lazily(clipboard: &NSPasteboard, dictation: &str) -> Result<
     *SUPPLIER.lock().unwrap_or_else(|error| error.into_inner()) = Some((id, supplier));
     clipboard.clearContents();
     write_items(clipboard, &[item])?;
-    Ok(LazyPaste { asked, id })
+    Ok(LazyPaste { asked, id, text })
 }
 
 /// Waits until `deadline` for an app to read the lazy paste, returning

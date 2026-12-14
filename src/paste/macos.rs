@@ -467,11 +467,10 @@ impl Paster {
                 None
             } else {
                 let inserted_change_count = self.clipboard.changeCount();
-                // A lazy paste nobody reads is written out as the text itself,
-                // so the restore thread keeps its own copy.
+                // The supplier and fallback writer share the same text.
                 Some((
                     restore.register(previous, previous_change_count, inserted_change_count),
-                    lazy.map(|lazy| (lazy, text.to_owned())),
+                    lazy,
                 ))
             }
         };
@@ -495,7 +494,7 @@ impl Paster {
                 thread::spawn(move || {
                     thread::sleep(CLIPBOARD_RESTORE_DELAY);
                     let after = after_paste(posted, lazy.is_some(), || {
-                        lazy.as_ref().is_some_and(|(paste, _)| {
+                        lazy.as_ref().is_some_and(|paste| {
                             promise::await_read(
                                 &paste.asked,
                                 deadline,
@@ -515,14 +514,15 @@ impl Paster {
                         RestoreDecision::Restore(previous) => {
                             let pb = clipboard.unwrap_or_else(NSPasteboard::generalPasteboard);
                             match (after, &lazy) {
-                                (AfterPaste::KeepDictation, Some((_, text))) => {
+                                (AfterPaste::KeepDictation, Some(paste)) => {
                                     // Written out, not left lazy: the text then
                                     // outlives Hex, and the next paste snapshots
                                     // it without asking Hex's main thread.
                                     tracing::warn!(
                                         "nothing read the paste; left the dictation on the clipboard"
                                     );
-                                    if let Err(error) = write_clipboard_text(&pb, text, true) {
+                                    if let Err(error) = write_clipboard_text(&pb, &paste.text, true)
+                                    {
                                         tracing::warn!(%error, "could not leave the dictation on the clipboard");
                                     }
                                 }
@@ -539,7 +539,7 @@ impl Paster {
                         // newer lazy paste replaces this supplier itself.
                         RestoreDecision::Superseded | RestoreDecision::NothingToRestore => false,
                     };
-                    if ours_is_gone && let Some((paste, _)) = &lazy {
+                    if ours_is_gone && let Some(paste) = &lazy {
                         paste.release();
                     }
                 });
