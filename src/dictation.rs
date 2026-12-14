@@ -404,7 +404,20 @@ impl DictationClip {
     /// quietly, with no tone or note; the log has the measured level, noise
     /// floor, relative threshold, and run length.
     pub fn is_near_silent(&self) -> bool {
-        let gate = LevelGate::measure(self.released());
+        // A loud enough window plus confirmed speech proves both gates pass.
+        let released = self.released();
+        if window_levels_dbfs(released)
+            .take(8 * PARAKEET_SAMPLE_RATE as usize / SILENCE_WINDOW_SAMPLES)
+            .any(|level| level >= SILENCE_THRESHOLD_DBFS)
+            && (self
+                .pause_chunks
+                .as_ref()
+                .is_some_and(|chunks| chunks.confirmed_speech(released.len()))
+                || crate::transcription::speech_detector::confirmed_prefix(released))
+        {
+            return false;
+        }
+        let gate = LevelGate::measure(released);
         let level_dbfs = gate.loudest_dbfs;
         if !gate.passes() {
             let evidence = self.silence_evidence();
@@ -737,8 +750,8 @@ impl Recording {
         // An exact 10 ms input block avoids buffering a second block
         // when the FFT rounds a 1024-sample request up to a whole ratio.
         let fast = cfg!(target_os = "macos")
-            && crate::labs::feature_on(crate::labs::Feature::CohereFast)
-            && crate::labs::nano_cpu(crate::app_settings::transcription_selection().1.model);
+            && crate::app_settings::transcription_selection().1.model
+                == crate::transcription::models::TranscriptionModelId::CohereTranscribe2Nano;
         #[cfg(test)]
         let fast = (fast || std::env::var("HEX_BENCH_FAST").as_deref() == Ok("1"))
             && std::env::var_os("HEX_BENCH_BASELINE").is_none();
@@ -1382,10 +1395,10 @@ impl DictationCapture {
         recording.show_live_text = recording.stream.is_some() && show;
         if recording.stream.is_none() {
             recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
-            if cfg!(target_os = "macos")
-                && show
+            // Nano can preview the unsealed audio with either pause policy.
+            if show
                 && let Some(chunks) = &mut recording.pause_chunks
-                && chunks.fast_english_nano()
+                && chunks.speculating()
             {
                 chunks.enable_preview();
                 recording.show_live_text = true;
@@ -1506,7 +1519,7 @@ impl DictationCapture {
         };
 
         let stream = recording.stream.take();
-        let pause_chunks = recording.pause_chunks.take();
+        let mut pause_chunks = recording.pause_chunks.take();
         let kept_tail = recording
             .recorded_through
             .and_then(|through| through.checked_duration_since(ended_at))
@@ -1523,6 +1536,9 @@ impl DictationCapture {
         #[cfg(target_os = "macos")]
         let capture = recording.capture.take();
         let samples = recording.finish(Some(ended_at + tail));
+        if let Some(chunks) = pause_chunks.as_deref_mut() {
+            chunks.claim_release_preview(&samples);
+        }
         Finish::Transcribe(DictationClip {
             tail_samples: samples_for(kept_tail, PARAKEET_SAMPLE_RATE).min(samples.len()),
             press_samples: samples_for(pre_press, PARAKEET_SAMPLE_RATE).min(samples.len()),

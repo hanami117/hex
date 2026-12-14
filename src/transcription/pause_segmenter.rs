@@ -168,11 +168,11 @@ impl PauseSegmenter {
     /// Key-up is a stronger end signal than an ordinary gap between words.
     /// Keep the current noise floor and speech history as the tail arrives.
     pub(crate) fn expect_end(&mut self) {
-        // A short command can overlap the tail too. Only relax the first
-        // piece on release, keeping the full pause and speech checks.
-        if self.piece_start == 0 {
-            self.thresholds.minimum_piece = Duration::from_millis(300);
-        }
+        // A short command or a short final clause after an earlier sealed pause
+        // chunk can end on release; relax minimum_piece on release while
+        // keeping the full 80 ms pause and speech checks (60 ms regressed WER
+        // +2 words on the 66-clip release suite).
+        self.thresholds.minimum_piece = Duration::from_millis(300);
         self.thresholds.pause = Duration::from_millis(80);
         self.thresholds.long_piece_pause = self.thresholds.pause;
     }
@@ -246,6 +246,19 @@ impl PauseSegmenter {
             && self.position - self.piece_start + pause - quiet
                 >= samples(self.thresholds.minimum_piece))
         .then(|| self.position - quiet + pause / 2)
+    }
+
+    /// Non-sealing speculative end-of-utterance cut matching [`Self::expect_end`]
+    /// Start when the 40 ms midpoint is available. Only the preview starts
+    /// early. Sealing still requires the full 80 ms pause and a matching cut.
+    pub(crate) fn speculative_end_cut(&self) -> Option<usize> {
+        let release_pause = samples(Duration::from_millis(80));
+        let quiet = self.silent_frames * FRAME_SAMPLES;
+        let min_piece = samples(Duration::from_millis(300));
+        (self.heard_speech
+            && quiet >= release_pause / 2
+            && self.position - self.piece_start >= min_piece)
+            .then(|| self.position - quiet + release_pause / 2)
     }
 
     /// The midpoint release will seal if no more speech arrives. Unlike

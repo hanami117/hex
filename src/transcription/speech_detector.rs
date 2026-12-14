@@ -85,6 +85,52 @@ pub(crate) fn detect_speech(samples: &[f32]) -> SpeechDetection {
     }
 }
 
+/// A complete Silero frame is 512 samples. Its causal scores for a whole
+/// number of frames are identical to the beginning of the full recording.
+/// An open segment can still shrink if silence began before the boundary,
+/// so accept it only when the last frame is positively speech. Otherwise
+/// require a closed segment or let the caller run the full detector.
+#[cfg(not(test))]
+pub(crate) fn confirmed_prefix(samples: &[f32]) -> bool {
+    const FRAME: usize = 512;
+    if samples.len() <= 64 * FRAME {
+        return false;
+    }
+    let mut state = lock_state();
+    let Some(session) = loaded_session(&mut state) else {
+        return false;
+    };
+    let options = VadOptions {
+        threshold: THRESHOLD,
+        min_speech_ms: MIN_SPEECH_MS,
+        ..VadOptions::default()
+    };
+    for n in [64 * FRAME, 256 * FRAME] {
+        if samples.len() <= n {
+            break;
+        }
+        let Ok(result) = session.run(&samples[..n], &options) else {
+            break;
+        };
+        if let Some(first) = result.segments.first()
+            && (first.end_sample < n as i64
+                || result
+                    .probs
+                    .last()
+                    .is_some_and(|&p| f64::from(p) >= THRESHOLD))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn confirmed_prefix(_samples: &[f32]) -> bool {
+    // The test override supplies a whole-clip verdict, never frame scores.
+    false
+}
+
 /// Whether 16 kHz mono `samples` contain speech, or `None` when the detector
 /// is not available and the caller should keep its current behavior.
 pub(crate) fn contains_speech(samples: &[f32]) -> Option<bool> {
