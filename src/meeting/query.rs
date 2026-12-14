@@ -227,7 +227,11 @@ impl Passage {
         let tokens = tokenize(&text);
         let mut frequencies = HashMap::new();
         for token in &tokens {
-            *frequencies.entry(token.stem.clone()).or_insert(0) += 1;
+            if let Some(count) = frequencies.get_mut(&token.stem) {
+                *count += 1;
+            } else {
+                frequencies.insert(token.stem.clone(), 1);
+            }
         }
         Self {
             kind,
@@ -734,6 +738,9 @@ fn passages(manifest: &MeetingManifest, entries: &[TranscriptEntry]) -> Vec<Pass
 
 /// Lowercase without diacritics: `Café` -> `cafe`.
 pub fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut folded = String::with_capacity(text.len());
     for character in text.chars() {
         for lower in character.to_lowercase() {
@@ -756,7 +763,7 @@ fn tokenize(text: &str) -> Vec<Token> {
             let folded = fold(word);
             if !folded.is_empty() {
                 tokens.push(Token {
-                    stem: stem(&folded),
+                    stem: stem(folded),
                     start: begin,
                     end,
                 });
@@ -782,8 +789,8 @@ fn tokenize(text: &str) -> Vec<Token> {
 
 /// A light English stemmer: `scheduled`, `schedules`, and `scheduling` all
 /// become `schedul`; `recurring` and `recur` become `recur`.
-fn stem(word: &str) -> String {
-    let mut stem = word.to_string();
+fn stem(word: impl Into<String>) -> String {
+    let mut stem = word.into();
     if stem.chars().count() <= 3 || stem.bytes().any(|byte| byte.is_ascii_digit()) {
         return stem;
     }
@@ -1288,14 +1295,11 @@ fn score(
         .map(|(stem, (count, _))| (stem, count))
         .collect::<HashMap<_, _>>();
     let average_length = total_length as f32 / passages.len() as f32;
-    let idf = |stem: &str| {
-        let frequency = document_frequency
-            .get(&stem.to_string())
-            .copied()
-            .unwrap_or(0) as f32;
+    let passages_with = |stem: &String| document_frequency.get(stem).copied().unwrap_or(0);
+    let idf = |stem: &String| {
+        let frequency = passages_with(stem) as f32;
         (1.0 + (documents as f32 - frequency + 0.5) / (frequency + 0.5)).ln()
     };
-    let passages_with = |stem: &String| document_frequency.get(stem).copied().unwrap_or(0);
     let common = (documents as f32 * COMMON_SHARE).max(COMMON_MIN_PASSAGES);
     let expansions = query
         .terms
@@ -1331,8 +1335,7 @@ fn score(
             let phrases = phrases
                 .into_iter()
                 .map(|alias| {
-                    let weight =
-                        alias.kind.weight() * alias.stems.iter().map(|stem| idf(stem)).sum::<f32>();
+                    let weight = alias.kind.weight() * alias.stems.iter().map(idf).sum::<f32>();
                     let label = alias.stems.join(" ");
                     (alias, label, weight)
                 })
@@ -1359,7 +1362,7 @@ fn score(
                 missing_phrase = true;
                 break;
             }
-            let phrase_idf = phrase.iter().map(|stem| idf(stem)).sum::<f32>();
+            let phrase_idf = phrase.iter().map(idf).sum::<f32>();
             phrase_score += 1.5 * phrase_idf * saturate(starts.len() as u32);
             for start in starts {
                 matched_positions.extend(start..start + phrase.len());
