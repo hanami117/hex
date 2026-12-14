@@ -1365,6 +1365,7 @@ impl Compositor<Hud> for HudCompositor {
             if hud.model.active() {
                 hud.drawn = Some(hud.model.step_live(now, dt, reduce));
             }
+            hud.hover.poll_submit();
             let can_hover = hud.can_hover_lock();
             let was_hovered = hud.hover.hovered;
             let hover_was_active = hud.hover.ui_visible();

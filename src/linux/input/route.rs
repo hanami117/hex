@@ -224,7 +224,14 @@ fn pinned_in(selected: &str, sources: &[Source]) -> Option<PinnedSource> {
 
 /// A replacement stream must appear separately from any input still open.
 pub(crate) fn stream_indices() -> Option<Vec<u32>> {
-    own_streams(std::process::id()).map(|own| own.into_iter().map(|stream| stream.index).collect())
+    let pid = std::process::id();
+    // Retry a transient pactl failure before opening the new stream, while
+    // the previous input can still be identified unambiguously.
+    let own = own_streams(pid).or_else(|| {
+        std::thread::sleep(STREAM_POLL);
+        own_streams(pid)
+    })?;
+    Some(own.into_iter().map(|stream| stream.index).collect())
 }
 
 /// Moves this process's capture streams to `pinned` from whichever source

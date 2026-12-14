@@ -73,7 +73,7 @@ static SUBMIT_ICON: Icon = Icon {
 /// monitors (and visible event-loop turns) drive `El::on_hover_change`.
 pub(super) struct HoverState {
     pub(super) hovered: bool,
-    submit_pending: bool,
+    submit_reply: Option<std::sync::mpsc::Receiver<crate::control::ControlReply>>,
     pub(super) spring: Spring,
     pub(super) input_mode: OverlayInput,
     /// Whether the last `view()` emitted visible hover controls. When `false`,
@@ -93,7 +93,7 @@ impl Default for HoverState {
     fn default() -> Self {
         Self {
             hovered: false,
-            submit_pending: false,
+            submit_reply: None,
             spring: Spring::at(0.0),
             input_mode: OverlayInput::None,
             ui_built: AtomicBool::new(false),
@@ -166,7 +166,16 @@ impl HoverState {
         self.disarm(overlay);
         self.spring.jump(0.0);
         self.locked_at = None;
-        self.submit_pending = false;
+        self.submit_reply = None;
+    }
+
+    // A refused stop has no Finishing event to reset the hover controls.
+    pub(super) fn poll_submit(&mut self) {
+        if let Some(reply) = &self.submit_reply
+            && !matches!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+        {
+            self.submit_reply = None;
+        }
     }
 
     pub(super) fn animating(&self) -> bool {
@@ -434,7 +443,7 @@ impl Hud {
     pub(super) fn can_hover_lock(&self) -> bool {
         crate::labs::liquid_glass_hud()
             && !crate::labs::classic_indicator()
-            && !self.hover.submit_pending
+            && self.hover.submit_reply.is_none()
             && self.is_shown()
             && (self.model.is_holding() || self.model.is_hands_free())
             && self.layout.island.is_none()
@@ -476,7 +485,7 @@ impl Hud {
     /// `hex dictation stop` does; never cancels. A click right after Lock (a
     /// double click) is ignored. HUD Lab's demo plays processing then done.
     pub(super) fn submit_active(&mut self) {
-        if self.hover.submit_pending || !crate::labs::liquid_glass_hud() {
+        if self.hover.submit_reply.is_some() || !crate::labs::liquid_glass_hud() {
             return;
         }
         if self
@@ -494,8 +503,8 @@ impl Hud {
         } else {
             #[cfg(target_os = "macos")]
             if let Some(runtime) = crate::macos_rune::runtime() {
-                let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-                self.hover.submit_pending = runtime
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                self.hover.submit_reply = runtime
                     .recognition(crate::recognition::RecognitionControl::Capture {
                         action: crate::control::CaptureAction::Stop,
                         print: None,
@@ -503,7 +512,8 @@ impl Hud {
                         microphone: None,
                         reply: tx,
                     })
-                    .is_ok();
+                    .ok()
+                    .map(|_| rx);
             }
         }
     }
