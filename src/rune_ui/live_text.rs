@@ -229,7 +229,7 @@ pub(crate) fn install<S: 'static>(
     let _ = LIVE.set(overlay.clone());
     let _ = PLACE.set(place);
     crate::dictation::live_text::watch(move |partial| {
-        // The bottom pill takes the words directly. End a previous standalone
+        // The HUD pill takes the words directly. End a previous standalone
         // line if the placement changed, leaving any notice on its own plate.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let partial = if let Some(words) = partial

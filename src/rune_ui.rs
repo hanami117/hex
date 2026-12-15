@@ -1680,7 +1680,7 @@ fn faded_body(k: &rune_kit::Kit, key: &str, content: El, fades: (f32, f32)) -> E
 mod tests;
 
 #[cfg(any(test, hex_capture))]
-mod offscreen;
+pub(crate) mod offscreen;
 
 #[cfg(test)]
 mod accessibility_tests;

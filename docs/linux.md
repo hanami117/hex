@@ -785,6 +785,13 @@ whenever a session starts, so reopening it per paste would pop up constantly.
   opt-in clipboard restore above, the opt-in call recording controls
   below, and the opt-in Annotate overlays below. Transcript text travels on stdin, not command-line
   arguments.
+- Labs › Live text shows provisional words inside the recording indicator at
+  either the top or bottom of the screen. Right-to-left text and characters
+  that need extra shaping or fonts use the separate text overlay. With
+  Parakeet v2 or v3, Hex waits for at least 1.5 seconds of audio after
+  trimming silence, then updates at most twice a second while you speak.
+  Releasing the shortcut cancels the preview. The final transcript still
+  comes from the recorded clip and its completed pause chunks.
 - The overlay uses layer-shell. Without it (GNOME), only the HUD opens on
   XWayland as an override-redirect, click-through window that never takes
   focus. The meeting capsules take clicks, so there a call offer opens the

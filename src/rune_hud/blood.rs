@@ -1,6 +1,6 @@
-//! One click-through recording surface. AppKit shapes a changed partial once.
+//! One click-through recording surface. Rasterize a changed partial once.
 //! The compositor reveals and scrolls that mask without queueing characters,
-//! touching the recognizer, or asking AppKit to relayout every frame.
+//! touching the recognizer, or laying out text every frame.
 
 use super::{DotFrame, Frame, Hud, Layout, Target, bytes, clear_pass};
 use rune::compose::DeviceKey;
@@ -26,7 +26,6 @@ const _: () = assert!(END > MAX_WIDTH + MAX_PENDING);
 
 #[derive(Default)]
 pub(super) struct Pill {
-    gpu: Option<Gpu>,
     line: String,
     painted: String,
     dirty: bool,
@@ -98,7 +97,13 @@ impl Motion {
     }
 }
 
-pub(super) fn render(f: &mut Frame<'_, Hud>, drawn: &DotFrame, layout: Layout, target: Target) {
+pub(super) fn render(
+    f: &mut Frame<'_, Hud>,
+    drawn: &DotFrame,
+    layout: Layout,
+    target: Target,
+    #[cfg(target_os = "linux")] slot: &mut Option<Gpu>,
+) {
     let key = f.device_key();
     let tick = Tick {
         dt: f.dt as f32,
@@ -107,9 +112,11 @@ pub(super) fn render(f: &mut Frame<'_, Hud>, drawn: &DotFrame, layout: Layout, t
         layout,
         target,
     };
-    let pill = &mut f.rt.state.pill;
-    pill.prewarm(key, f.device, f.format);
-    pill.draw(f.queue, f.encoder, f.target, tick);
+    let hud = &mut f.rt.state;
+    #[cfg(target_os = "macos")]
+    let slot = &mut hud.pill_gpu;
+    let gpu = hud.pill.prewarm(slot, key, f.device, f.format);
+    hud.pill.draw(gpu, f.queue, f.encoder, f.target, tick);
 }
 
 struct Tick {
@@ -154,30 +161,31 @@ impl Pill {
         self.dirty = true;
     }
 
-    pub(super) fn prewarm(
+    pub(super) fn prewarm<'a>(
         &mut self,
+        slot: &'a mut Option<Gpu>,
         key: DeviceKey,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
-    ) {
-        if self
-            .gpu
+    ) -> &'a Gpu {
+        if slot
             .as_ref()
             .is_none_or(|gpu| gpu.key != key || gpu.format != format)
         {
-            self.gpu = Some(Gpu::new(key, device, format));
             self.dirty = !self.line.is_empty();
+            return slot.insert(Gpu::new(key, device, format));
         }
+        slot.as_ref().expect("pill prepared for this device")
     }
 
     fn draw(
         &mut self,
+        gpu: &Gpu,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         tick: Tick,
     ) {
-        let gpu = self.gpu.as_mut().expect("pill prepared for this device");
         if self.dirty {
             self.dirty = false;
             let prefix = removed_prefix(&self.painted, &self.line);
@@ -311,11 +319,29 @@ fn upload(
     ))
 }
 
-/// Linux has no AppKit: rasterize the line with fontconfig's sans-serif face
-/// through ab_glyph, into the same right-aligned mask and with AppKit's
-/// metrics (a 24 px em on the 2× mask, 0.36 px of tracking per character).
-/// Kerning comes from the font's `kern` table; there is no complex-script
-/// shaping or font fallback, so a glyph the face lacks draws as its notdef.
+/// Use Hex's bundled Inter so the first frame never waits on fontconfig,
+/// a subprocess or disk I/O. Unsupported text stays on Rune's shaped plate.
+#[cfg(target_os = "linux")]
+fn face() -> Option<&'static ab_glyph::FontRef<'static>> {
+    static FACE: std::sync::OnceLock<Option<ab_glyph::FontRef<'static>>> =
+        std::sync::OnceLock::new();
+    FACE.get_or_init(|| ab_glyph::FontRef::try_from_slice(rune_theme_opencode::FONTS.first()?).ok())
+        .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn supports(text: &str) -> bool {
+    use ab_glyph::Font;
+    // A mark with a separate code point needs shaping for correct placement.
+    face().is_some_and(|font| {
+        text.chars().all(|c| {
+            c.is_whitespace()
+                || (!unicode_normalization::char::is_combining_mark(c) && font.glyph_id(c).0 != 0)
+        })
+    })
+}
+
+/// Match the AppKit mask's 24 px em and 0.36 px tracking at 2× density.
 #[cfg(target_os = "linux")]
 fn upload(
     queue: &wgpu::Queue,
@@ -326,7 +352,7 @@ fn upload(
     use ab_glyph::{Font, ScaleFont, point};
 
     const TRACKING: f32 = 0.36;
-    let font = linux_font::face()?;
+    let font = face()?;
     let scale = ab_glyph::PxScale::from(24.0 * font.height_unscaled() / font.units_per_em()?);
     let scaled = font.as_scaled(scale);
     let measure = |s: &str| {
@@ -393,57 +419,7 @@ fn upload(
     Some((width.round() / DENSITY, removed.round() / DENSITY))
 }
 
-#[cfg(target_os = "linux")]
-mod linux_font {
-    use std::sync::OnceLock;
-
-    use ab_glyph::FontVec;
-
-    /// The face that stands in for AppKit's system font: fontconfig's
-    /// sans-serif at medium weight, else a common face; loaded once.
-    pub(super) fn face() -> Option<&'static FontVec> {
-        static FACE: OnceLock<Option<FontVec>> = OnceLock::new();
-        FACE.get_or_init(load).as_ref()
-    }
-
-    fn load() -> Option<FontVec> {
-        let mut candidates = Vec::new();
-        if let Some(matched) = crate::desktop::background_process::command("fc-match")
-            .args(["-f", "%{file}\n%{index}", "sans-serif:weight=medium"])
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-        {
-            let mut lines = matched.lines();
-            if let Some(file) = lines.next().filter(|file| !file.is_empty()) {
-                let index = lines
-                    .next()
-                    .and_then(|i| i.trim().parse().ok())
-                    .unwrap_or(0);
-                candidates.push((file.to_owned(), index));
-            }
-        }
-        for file in [
-            "/usr/share/fonts/noto/NotoSans-Medium.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ] {
-            candidates.push((file.to_owned(), 0));
-        }
-        let face = candidates.into_iter().find_map(|(file, index)| {
-            let data = std::fs::read(&file).ok()?;
-            FontVec::try_from_vec_and_index(data, index).ok()
-        });
-        if face.is_none() {
-            tracing::warn!("live dictation pill: no font could be loaded; it shows no words");
-        }
-        face
-    }
-}
-
-struct Gpu {
+pub(super) struct Gpu {
     key: DeviceKey,
     format: wgpu::TextureFormat,
     mask: wgpu::Texture,
