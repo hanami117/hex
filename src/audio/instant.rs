@@ -10,6 +10,9 @@ pub struct CaptureInstant(u64);
 
 impl CaptureInstant {
     pub const ZERO: Self = Self(0);
+    /// The saturated value an unusable driver report becomes, never a time.
+    #[cfg(any(target_os = "windows", test))]
+    pub const MAX: Self = Self(u64::MAX);
 
     pub const fn from_nanos(nanos: u64) -> Self {
         Self(nanos)
@@ -91,6 +94,123 @@ pub fn duration_for_frames(frames: usize, sample_rate: u32) -> Duration {
     Duration::from_nanos(nanos as u64)
 }
 
+/// How far the audio fallback may lead the process clock. Audio delivered in
+/// a burst briefly leads wall time; beyond this the timeline follows the clock,
+/// so a long-lived stream cannot drift ahead and trim a release.
+#[cfg(any(target_os = "windows", test))]
+const FALLBACK_LEAD: Duration = Duration::from_millis(100);
+
+/// Turns the capture time a driver reports for each packet into the timeline a
+/// dictation hold is measured on. A driver that reports a usable, advancing
+/// time keeps it untouched, including the jump a real stall shows. A driver
+/// that stamps every packet with one unusable value (the saturated
+/// `u64::MAX` a WASAPI QPC read of `0x8000_0000_0000_0000` becomes, #3228)
+/// briefly falls back to the audio delivered plus the process clock. A later
+/// advancing report restores the driver's timing, so a
+/// single glitch never latches the fallback.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+pub(crate) struct CaptureClock {
+    last: Option<CaptureInstant>,
+    /// Driver packet start before mapping to our timeline. A recovering
+    /// driver can advance even while it trails the synthetic packet end.
+    last_driver: Option<CaptureInstant>,
+    /// Offset for streams whose first packets had no usable driver time.
+    offset_ns: i128,
+    fallback: Option<AudioFallback>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct AudioFallback {
+    anchor_through: CaptureInstant,
+    anchor_wall: CaptureInstant,
+    frames: usize,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl CaptureClock {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn captured_through(
+        &mut self,
+        reported_at: CaptureInstant,
+        frames: usize,
+        sample_rate: u32,
+    ) -> CaptureInstant {
+        self.captured_through_with(reported_at, frames, sample_rate, CaptureInstant::now)
+    }
+
+    /// A zero-frame callback carries no audio and cannot move either clock;
+    /// ignoring it keeps one empty callback from looking like a frozen driver.
+    fn captured_through_with(
+        &mut self,
+        reported_at: CaptureInstant,
+        frames: usize,
+        sample_rate: u32,
+        now: impl FnOnce() -> CaptureInstant,
+    ) -> CaptureInstant {
+        if frames == 0 {
+            return self.last.unwrap_or_else(now);
+        }
+        let duration = duration_for_frames(frames, sample_rate);
+        let valid = reported_at != CaptureInstant::ZERO
+            && reported_at
+                .checked_add(duration)
+                .is_some_and(|end| end != CaptureInstant::MAX);
+        if valid
+            && self
+                .last_driver
+                .is_none_or(|previous| reported_at > previous)
+        {
+            if self.last_driver.is_none()
+                && let Some(last) = self.last
+            {
+                // The fallback started on the process clock. Preserve a stall
+                // before the first timed packet, or append to queued audio
+                // when it already leads wall time.
+                let start = last.max(now().sub_frames(frames, sample_rate));
+                self.offset_ns = i128::from(start.0) - i128::from(reported_at.0);
+            }
+            self.last_driver = Some(reported_at);
+            self.fallback = None;
+            let mapped = i128::from(reported_at.0) + self.offset_ns;
+            let start = CaptureInstant(mapped.clamp(0, i128::from(u64::MAX)) as u64);
+            let start = self.last.map_or(start, |last| last.max(start));
+            let through = start.checked_add(duration).unwrap_or(CaptureInstant::MAX);
+            self.last = Some(through);
+            return through;
+        }
+
+        let now = now();
+        let fallback = self.fallback.get_or_insert(AudioFallback {
+            anchor_through: self.last.unwrap_or(now),
+            anchor_wall: now,
+            frames: 0,
+        });
+        fallback.frames = fallback.frames.saturating_add(frames);
+        let audio_total = duration_for_frames(fallback.frames, sample_rate);
+        let wall_total = now.duration_since(fallback.anchor_wall);
+        // Preserve packet spacing through a burst and catch up after stalls.
+        let advance = audio_total.clamp(wall_total, wall_total + FALLBACK_LEAD);
+        let through = fallback
+            .anchor_through
+            .checked_add(advance)
+            .unwrap_or(CaptureInstant::MAX);
+        self.last = Some(through);
+        through
+    }
+
+    #[cfg(test)]
+    fn captured_through_at(
+        &mut self,
+        reported_at: CaptureInstant,
+        frames: usize,
+        sample_rate: u32,
+        now: CaptureInstant,
+    ) -> CaptureInstant {
+        self.captured_through_with(reported_at, frames, sample_rate, || now)
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn scale_mach_ticks(ticks: u64, numerator: u32, denominator: u32) -> u64 {
     let nanos = u128::from(ticks) * u128::from(numerator) / u128::from(denominator);
@@ -126,6 +246,312 @@ impl Add<Duration> for CaptureInstant {
     }
 }
 
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    const RATE: u32 = 48_000;
+    /// 20 ms, a common WASAPI packet.
+    const FRAMES: usize = 960;
+
+    fn period() -> Duration {
+        duration_for_frames(FRAMES, RATE)
+    }
+
+    fn anchor() -> CaptureInstant {
+        CaptureInstant::from_nanos(1_000_000_000)
+    }
+
+    fn later(instant: CaptureInstant, duration: Duration) -> CaptureInstant {
+        instant.checked_add(duration).expect("capture time")
+    }
+
+    /// The Windows QPC read a virtual microphone driver returns
+    /// (0x8000_0000_0000_0000) saturates to this sentinel.
+    fn frozen() -> CaptureInstant {
+        CaptureInstant::from_nanos(u64::MAX)
+    }
+
+    #[test]
+    fn a_saturated_windows_qpc_read_is_not_a_capture_time() {
+        // cpal 0.18 turns the raw 0x8000_0000_0000_0000 QPC into these
+        // seconds/nanoseconds; the capture conversion must not leak it in.
+        let qpc = cpal::StreamInstant::new(922_337_203_685, 477_580_800);
+        assert_eq!(
+            CaptureInstant::from_stream(qpc),
+            CaptureInstant::from_nanos(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn a_frozen_driver_clock_advances_by_delivered_audio() {
+        let mut clock = CaptureClock::default();
+        let mut now = anchor();
+        let first = clock.captured_through_with(frozen(), FRAMES, RATE, || now);
+        assert!(
+            first > anchor() && first < CaptureInstant::MAX,
+            "the saturated report must not leak in"
+        );
+        let mut previous = first;
+        for _ in 0..399 {
+            now = later(now, period());
+            let next = clock.captured_through_with(frozen(), FRAMES, RATE, || now);
+            assert_eq!(
+                next.duration_since(previous),
+                period(),
+                "each packet must move the timeline by its audio"
+            );
+            previous = next;
+        }
+        assert_eq!(previous.duration_since(first), period() * 399);
+    }
+
+    #[test]
+    fn a_frozen_driver_clock_still_passes_the_dictation_hold_threshold() {
+        let mut clock = CaptureClock::default();
+        let mut now = anchor();
+        let first = clock.captured_through_with(frozen(), FRAMES, RATE, || now);
+        let mut through = first;
+        for _ in 0..399 {
+            now = later(now, period());
+            through = clock.captured_through_with(frozen(), FRAMES, RATE, || now);
+        }
+        assert!(
+            through.duration_since(first) >= crate::dictation::MINIMUM_HOLD_DURATION,
+            "an 8 s hold must not measure as a tap"
+        );
+    }
+
+    /// The end-to-end Windows failure: a frozen driver made an 8 s hold look
+    /// like a 0 ms tap, so `finish_with_tail` discarded it. Through the
+    /// fallback, the same hold becomes a transcribable capture.
+    #[test]
+    fn a_frozen_driver_clock_turns_a_discarded_hold_into_a_transcribe() {
+        // The saturated QPC sentinel and a driver stuck on device position
+        // zero are both unusable clocks.
+        for reported in [frozen(), CaptureInstant::ZERO] {
+            let mut clock = CaptureClock::default();
+            let mut capture = crate::dictation::DictationCapture::new(RATE);
+            let audio = vec![0.01_f32; FRAMES];
+            let mut now = anchor();
+            let first = clock.captured_through_with(reported, FRAMES, RATE, || now);
+            capture.start_hotkey_at(first, Duration::ZERO);
+            let mut through = first;
+            for _ in 0..400 {
+                now = later(now, period());
+                through = clock.captured_through_with(reported, FRAMES, RATE, || now);
+                capture.ingest_with_pending(&audio, through, None);
+            }
+            assert!(capture.become_intentional(through));
+            assert!(capture.would_transcribe(through));
+            assert!(matches!(
+                capture.finish_with_tail(through, Duration::ZERO),
+                crate::dictation::Finish::Transcribe(_)
+            ));
+        }
+    }
+
+    /// A zero-frame callback carries no audio; it must neither start the
+    /// fallback nor move the timeline off a later real driver report.
+    #[test]
+    fn a_zero_frame_callback_does_not_start_the_fallback() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        let empty = clock.captured_through_with(frozen(), 0, RATE, || {
+            panic!("an empty callback must not read the process clock")
+        });
+        assert_eq!(empty, first);
+        let resumed_at = later(first_at, Duration::from_secs(2));
+        let resumed = clock.captured_through_at(resumed_at, FRAMES, RATE, anchor());
+        assert_eq!(
+            resumed,
+            later(resumed_at, period()),
+            "a real report after an empty callback stays the driver's"
+        );
+    }
+
+    /// One non-advancing report is a glitch, not a permanently frozen clock:
+    /// the next report that overtakes the audio timeline wins again.
+    #[test]
+    fn a_single_non_advancing_report_does_not_latch_the_fallback() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        // The repeated timestamp still carries a full packet.
+        let glitch = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        assert_eq!(glitch, later(first, period()));
+        // The next packet advances normally, so the driver's clock wins.
+        let resumed_at = later(first_at, period() * 2);
+        let resumed = clock.captured_through_at(resumed_at, FRAMES, RATE, anchor());
+        assert_eq!(resumed, later(resumed_at, period()));
+        // A later real stall is still the driver's own time, not audio.
+        let stalled_at = later(resumed, Duration::from_secs(2));
+        let stalled = clock.captured_through_at(stalled_at, FRAMES, RATE, anchor());
+        assert_eq!(stalled, later(stalled_at, period()));
+    }
+
+    /// A single saturated report is a timestamp error, not a frozen clock:
+    /// the next advancing report restores the driver's timing.
+    #[test]
+    fn a_single_saturated_report_does_not_latch_the_fallback() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        let held = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        assert_eq!(held, later(first, period()));
+        let resumed_at = later(first_at, period() * 2);
+        let resumed = clock.captured_through_at(resumed_at, FRAMES, RATE, anchor());
+        assert_eq!(resumed, later(resumed_at, period()));
+    }
+
+    /// A driver report that overtakes the fallback is usable again and is
+    /// kept, including its own future stalls.
+    #[test]
+    fn a_driver_time_that_overtakes_the_fallback_is_used_again() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let _first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        let _held = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        let _fallback = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        let resumed_at = later(first_at, Duration::from_secs(2));
+        let resumed = clock.captured_through_at(resumed_at, FRAMES, RATE, anchor());
+        assert_eq!(resumed, later(resumed_at, period()));
+        let next_at = later(resumed_at, period());
+        let next = clock.captured_through_at(next_at, FRAMES, RATE, anchor());
+        assert_eq!(next, later(next_at, period()));
+    }
+
+    /// A real delivery stall while the fallback is active still advances the
+    /// timeline by the stall, so gaps and meeting alignment stay truthful.
+    #[test]
+    fn a_stall_in_the_fallback_advances_by_the_arrival_gap() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        let held = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        assert_eq!(held, later(first, period()));
+        let second = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        assert_eq!(second.duration_since(held), period());
+        let stalled_now = later(anchor(), Duration::from_secs(2));
+        let stalled = clock.captured_through_with(frozen(), FRAMES, RATE, || stalled_now);
+        assert_eq!(
+            stalled,
+            later(first, Duration::from_secs(2)),
+            "the fallback must include the time the stream delivered nothing"
+        );
+    }
+
+    /// The fallback may lead the process clock only briefly; a burst of
+    /// queued audio must not run the timeline arbitrarily ahead of it.
+    #[test]
+    fn the_fallback_lead_over_wall_time_is_bounded() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        let mut through = first;
+        for _ in 0..100 {
+            through = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        }
+        assert!(
+            through.duration_since(first) <= FALLBACK_LEAD + period(),
+            "the fallback ran {} past its anchor",
+            through.duration_since(first).as_millis()
+        );
+    }
+
+    #[test]
+    fn a_real_driver_clock_is_kept_including_a_stall() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        assert_eq!(
+            first,
+            first_at.checked_add(period()).expect("first capture time")
+        );
+        // The next packet starts where the previous one ended.
+        let second = clock.captured_through_at(first, FRAMES, RATE, anchor());
+        assert_eq!(second, first.checked_add(period()).expect("second"));
+        // A driver that delivered nothing for two seconds reports the jump,
+        // and that real timing is kept rather than smoothed away.
+        let stalled_at = second
+            .checked_add(Duration::from_secs(2))
+            .expect("stalled capture time");
+        let stalled = clock.captured_through_at(stalled_at, FRAMES, RATE, anchor());
+        assert_eq!(
+            stalled,
+            stalled_at.checked_add(period()).expect("stalled through")
+        );
+    }
+
+    #[test]
+    fn a_reported_time_that_stops_or_goes_back_never_moves_the_timeline_back() {
+        let mut clock = CaptureClock::default();
+        let first_at = CaptureInstant::from_nanos(50_000_000_000);
+        let first = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        let repeated = clock.captured_through_at(first_at, FRAMES, RATE, anchor());
+        assert_eq!(repeated, later(first, period()));
+        let backwards_at = first_at
+            .checked_sub(Duration::from_secs(1))
+            .expect("earlier capture time");
+        let backwards = clock.captured_through_at(backwards_at, FRAMES, RATE, anchor());
+        assert_eq!(backwards.duration_since(repeated), period());
+    }
+
+    /// A failed or reopened stream gets a fresh clock: a real report on the
+    /// new stream is trusted again rather than carried over from the old one.
+    #[test]
+    fn a_reopened_stream_starts_from_its_own_driver_time() {
+        let mut first = CaptureClock::default();
+        let _ = first.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        let _ = first.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        let mut reopened = CaptureClock::default();
+        let at = CaptureInstant::from_nanos(70_000_000_000);
+        assert_eq!(
+            reopened.captured_through_at(at, FRAMES, RATE, anchor()),
+            at.checked_add(period()).expect("reopened capture time")
+        );
+    }
+
+    #[test]
+    fn invalid_first_reports_recover_without_switching_clock_epochs() {
+        for invalid in [CaptureInstant::ZERO, frozen()] {
+            let mut clock = CaptureClock::default();
+            let first = clock.captured_through_at(invalid, FRAMES, RATE, anchor());
+            assert_eq!(first, later(anchor(), period()));
+            let qpc = CaptureInstant::from_nanos(90_000_000_000);
+            let second = clock.captured_through_at(qpc, FRAMES, RATE, anchor());
+            assert_eq!(second, later(first, period()));
+            let stalled = later(qpc, Duration::from_secs(2));
+            let third = clock.captured_through_at(stalled, FRAMES, RATE, anchor());
+            assert_eq!(third, later(second, Duration::from_secs(2)));
+        }
+    }
+
+    #[test]
+    fn a_stall_before_the_first_timed_packet_survives_clock_recovery() {
+        let mut clock = CaptureClock::default();
+        let first = clock.captured_through_at(frozen(), FRAMES, RATE, anchor());
+        let resumed = later(first, Duration::from_secs(2));
+        let qpc = CaptureInstant::from_nanos(90_000_000_000);
+        assert_eq!(
+            clock.captured_through_at(qpc, FRAMES, RATE, resumed),
+            resumed
+        );
+        let next = clock.captured_through_at(later(qpc, period()), FRAMES, RATE, resumed);
+        assert_eq!(next, later(resumed, period()));
+    }
+
+    #[test]
+    fn a_lagging_driver_recovers_at_the_packet_rate() {
+        let mut clock = CaptureClock::default();
+        for index in [0, 0, 0, 1, 2] {
+            clock.captured_through_at(later(anchor(), period() * index), FRAMES, RATE, anchor());
+        }
+        assert!(clock.fallback.is_none());
+        assert_eq!(clock.last, Some(later(anchor(), period() * 5)));
+    }
+}
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::scale_mach_ticks;

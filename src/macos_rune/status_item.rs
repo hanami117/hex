@@ -533,6 +533,11 @@ struct KeyEquivalent {
 /// unbound, modifier-only, or a key a menu can't name (a mouse button).
 fn paste_last_key(binding: Option<&HotkeyBinding>) -> Option<KeyEquivalent> {
     let binding = binding?;
+    // AppKit cannot require a physical Fn press for a menu equivalent.
+    // Leave the full chord to the global shortcut handler.
+    if binding.modifiers.function {
+        return None;
+    }
     let key = menu_key(&binding.key.as_ref()?.label)?;
     let shortcut = binding.modifiers;
     let mut modifiers = NSEventModifierFlags::empty();
@@ -541,7 +546,6 @@ fn paste_last_key(binding: Option<&HotkeyBinding>) -> Option<KeyEquivalent> {
         (shortcut.option.is_some(), NSEventModifierFlags::Option),
         (shortcut.shift.is_some(), NSEventModifierFlags::Shift),
         (shortcut.command.is_some(), NSEventModifierFlags::Command),
-        (shortcut.function, NSEventModifierFlags::Function),
     ] {
         if held {
             modifiers |= flag;
@@ -1649,6 +1653,9 @@ mod tests {
             ..HotkeyBinding::paste_last_default()
         };
         assert_eq!(paste_last_key(Some(&modifier_only)), None);
+        let mut with_fn = HotkeyBinding::paste_last_default();
+        with_fn.modifiers.function = true;
+        assert_eq!(paste_last_key(Some(&with_fn)), None);
         assert_eq!(menu_key("F12").as_deref(), Some("\u{F70F}"));
         assert_eq!(menu_key("Space").as_deref(), Some(" "));
         assert_eq!(menu_key(","), Some(",".into()));

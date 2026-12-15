@@ -71,7 +71,7 @@ pub(super) fn handle_hotkey_action(
             events.dictation(DictationPhase::Started, "")?;
             emit_state(events, true, device)
         }
-        HotkeyAction::Finish => {
+        HotkeyAction::Finish | HotkeyAction::FinishNow => {
             // Show release before context collection and the adaptive audio
             // tail. Only Submitted may add a job or change the Caps Lock LED.
             if let Some(hud) = indicator.hud {
@@ -92,6 +92,13 @@ pub(super) fn handle_hotkey_action(
                 print,
                 raw,
                 None,
+                // Labs › Stop immediately in Toggle mode: Toggle's stopping
+                // press keeps no release tail.
+                if action == HotkeyAction::FinishNow {
+                    FinishTail::Immediate
+                } else {
+                    FinishTail::After(POST_RELEASE_TAIL)
+                },
             )
             .map(drop)
         }
@@ -170,6 +177,7 @@ pub(super) fn finish_hotkey_dictation(
     print: Option<PrintReply>,
     raw: bool,
     stop_phrase: Option<String>,
+    tail: FinishTail,
 ) -> Result<FinishResult> {
     if dictation.become_intentional(action_at)? && pressed_cold {
         feedback::play(Tone::DictationStart);
@@ -187,7 +195,7 @@ pub(super) fn finish_hotkey_dictation(
         None => finish_dictation(
             dictation,
             action_at,
-            POST_RELEASE_TAIL,
+            tail,
             worker,
             if raw {
                 TranscriptionTarget::RawPaste
@@ -203,7 +211,7 @@ pub(super) fn finish_hotkey_dictation(
         Some(print) => finish_dictation_with(
             dictation,
             action_at,
-            POST_RELEASE_TAIL,
+            tail,
             // Narration lands on its screenshot either way, never pasted.
             |clip, _| worker.transcribe_printed(clip, print, raw, context.clone(), stop_phrase),
             device,
@@ -426,6 +434,7 @@ pub(super) fn control_dictation(
                 print,
                 raw,
                 None,
+                FinishTail::After(POST_RELEASE_TAIL),
             )?;
             match finished {
                 FinishResult::Discarded | FinishResult::Silent if printing => {

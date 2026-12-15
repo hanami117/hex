@@ -25,8 +25,8 @@ use macos::ClipboardFlavor;
 use macos::{CLIPBOARD_MANAGER_MARKERS, ClipboardRestore, write_items};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
-    ClipboardSnapshot, capture_clipboard, note_paste, paste_generation, restore_clipboard,
-    with_smart_spacing, write_clipboard_text,
+    ClipboardSnapshot, audio_fits_wav_cap, capture_clipboard, note_paste, paste_generation,
+    restore_clipboard, with_smart_spacing, write_clipboard_text,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{PasteMode, Paster};

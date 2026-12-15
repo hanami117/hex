@@ -124,13 +124,22 @@ const ALLOW: &[AllowRow] = &[
         "Reduce Motion snaps layout positions in one frame instead of springing",
     )
     .max(44),
+    // The score displaces three message regions together in the reduced
+    // handoff. Count them separately from unrelated layout changes.
+    AllowRow::new(
+        "flash",
+        "bubble/msg",
+        "handoff/reduced",
+        "the conversation snaps into place when the score arrives",
+    )
+    .max(3),
     AllowRow::new(
         "flash",
         "",
         "/reduced",
         "Reduce Motion snaps rows and controls in one frame instead of gliding",
     )
-    .max(20),
+    .max(19),
     AllowRow::new(
         "pop-in",
         "",
