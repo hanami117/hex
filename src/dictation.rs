@@ -1391,16 +1391,16 @@ impl DictationCapture {
         }
         recording.stream = None;
         recording.stream = engine.begin_ignoring_head(recording.head_ignored());
-        let show = crate::labs::live_text() || crate::dictation::live_text::board_demanded();
+        let live_text = crate::labs::live_text();
+        let show = live_text || crate::dictation::live_text::board_demanded();
         recording.show_live_text = recording.stream.is_some() && show;
         if recording.stream.is_none() {
             recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
-            // Nano can preview the unsealed audio with either pause policy.
             if show
+                && recording.feed_limit.is_none()
                 && let Some(chunks) = &mut recording.pause_chunks
-                && chunks.previews()
+                && chunks.enable_preview(live_text)
             {
-                chunks.enable_preview();
                 recording.show_live_text = true;
             }
         }
