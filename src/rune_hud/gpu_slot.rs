@@ -96,6 +96,7 @@ fn linux_live_pill_goldens_and_idle_release() {
         assert!(std::env::var_os("HEX_UPDATE_GOLDENS").is_none());
         return;
     };
+    let _reset = super::tests::ResetHudLabs;
     crate::labs::apply(&LabsSettings {
         live_text: true,
         ..Default::default()
@@ -168,5 +169,4 @@ fn linux_live_pill_goldens_and_idle_release() {
         slot.release_if_idle(generation);
         assert!(slot.pill.is_none());
     }
-    crate::labs::apply(&LabsSettings::default());
 }

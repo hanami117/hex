@@ -156,8 +156,8 @@ impl PauseChunks {
         self.speculate = true;
     }
 
-    /// Nano can also supply the practice field. Offline Parakeet readings
-    /// are opt-in and never enable Nano's release speculation.
+    /// Practice can use Nano's existing speculation. Only explicit Live text
+    /// opt-in may start extra offline Parakeet decodes during a recording.
     pub(crate) fn enable_preview(&mut self, live_text: bool) -> bool {
         use crate::transcription::models::TranscriptionModelId::{ParakeetV2, ParakeetV3};
         let parakeet = cfg!(target_os = "linux")

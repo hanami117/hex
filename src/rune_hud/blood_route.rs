@@ -187,6 +187,7 @@ mod tests {
 
     #[test]
     fn inline_previews_end_without_waiting_and_never_cross_recordings() {
+        let _reset = crate::rune_hud::tests::ResetHudLabs;
         crate::labs::apply(&LabsSettings {
             live_text: true,
             ..Default::default()
@@ -241,6 +242,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_routes_both_edges_and_clears_on_hide_or_switch() {
+        let _reset = crate::rune_hud::tests::ResetHudLabs;
         let mut labs = LabsSettings {
             live_text: true,
             ..Default::default()
@@ -297,6 +299,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn bottom_only_respects_alternate_huds_dock_and_height_override() {
+        let _reset = crate::rune_hud::tests::ResetHudLabs;
         let mut labs = LabsSettings {
             live_text: true,
             ..Default::default()

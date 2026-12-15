@@ -1190,9 +1190,9 @@ fn a_frame_drawn_since_the_last_poll_keeps_the_timer_armed() {
     assert!(!hud.armed, "no frame since the last poll, and a stale one");
 }
 
-struct ResetLiquidGlassLab;
+pub(super) struct ResetHudLabs;
 
-impl Drop for ResetLiquidGlassLab {
+impl Drop for ResetHudLabs {
     fn drop(&mut self) {
         crate::labs::apply(&crate::app_settings::LabsSettings::default());
         hover_lock::set_pointer_over_hud(false);
@@ -1201,7 +1201,7 @@ impl Drop for ResetLiquidGlassLab {
 
 #[test]
 fn default_off_uniforms_wake_and_hover_gate_match_stock_hud() {
-    let _reset = ResetLiquidGlassLab;
+    let _reset = ResetHudLabs;
     crate::labs::apply(&crate::app_settings::LabsSettings::default());
     assert!(!crate::labs::liquid_glass_hud());
 
@@ -1370,7 +1370,7 @@ fn liquid_glass_starts_crisp_and_keeps_processing_and_island_stock() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_hover_lock_transitions_to_submit_and_guards_double_click() {
-    let _reset = ResetLiquidGlassLab;
+    let _reset = ResetHudLabs;
     crate::labs::apply(&crate::app_settings::LabsSettings {
         liquid_glass_hud: true,
         ..Default::default()
@@ -1449,7 +1449,7 @@ fn macos_hover_lock_transitions_to_submit_and_guards_double_click() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_overlay_hover_lifecycle_rearms_across_leave_and_rapid_restart_during_retraction() {
-    let _reset = ResetLiquidGlassLab;
+    let _reset = ResetHudLabs;
     crate::labs::apply(&crate::app_settings::LabsSettings {
         liquid_glass_hud: true,
         ..Default::default()
@@ -1630,18 +1630,9 @@ fn dismiss_clears_animating_and_hidden_hud_never_requests_frames() {
     assert!(!wants_frame(true, false));
 }
 
-struct ResetClassicLab;
-
-impl Drop for ResetClassicLab {
-    fn drop(&mut self) {
-        crate::labs::apply(&crate::app_settings::LabsSettings::default());
-        hover_lock::set_pointer_over_hud(false);
-    }
-}
-
 #[test]
 fn classic_indicator_lab_gates_plate_height_and_hover_lock_cleanly() {
-    let _reset = ResetClassicLab;
+    let _reset = ResetHudLabs;
     crate::labs::apply(&crate::app_settings::LabsSettings::default());
     assert!(!crate::labs::classic_indicator());
     assert_eq!(plate_height(), dot_scope::PLATE_HEIGHT);
